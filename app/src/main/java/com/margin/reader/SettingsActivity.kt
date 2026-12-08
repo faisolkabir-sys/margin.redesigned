@@ -54,8 +54,8 @@ class SettingsActivity : Activity() {
 		body.removeAllViews()
 
 		/* ---------- colours ---------- */
-		body.addView(header("COLOURS"))
-		body.addView(Ui.text(c, "These four colours are used for highlights, underlines, the pen, notes and callouts. A name is optional; the Notes panel can filter by it.", 13f, Ui.MUTED).apply { setPadding(0, 0, 0, Ui.dp(c, 10f)) })
+		body.addView(header("ANNOTATION TOOLS"))
+		body.addView(Ui.text(c, "These four colours are used for highlights, underlines, the pen and notes. A name is optional; the Notes panel can filter by it.", 13f, Ui.MUTED).apply { setPadding(0, 0, 0, Ui.dp(c, 10f)) })
 		val cols = Store.colours(c)
 		val names = Store.colourNames(c)
 		val box = card()
@@ -101,46 +101,47 @@ class SettingsActivity : Activity() {
 		body.addView(actions)
 		if (favs.isNotEmpty()) body.addView(Ui.text(c, "Long-press a favourite to delete it.", 12f, Ui.MUTED).apply { setPadding(0, Ui.dp(c, 8f), 0, 0) })
 
+		body.addView(card().apply { addView(Sheets.switchRow(c, "Highlighter: a line down the margin highlights the lines beside it", Store.marginHighlight(c)) { Store.setMarginHighlight(c, it) }) })
+
 		/* ---------- reading ---------- */
 		body.addView(header("READING"))
 		val rd = card()
-		rd.addView(Sheets.switchRow(c, "Find new PDFs when Margin opens (Library → ↻ does it any time)", Store.autoScan(c)) { Store.setAutoScan(c, it) })
 		rd.addView(Ui.text(c, "Page slider", 14f).apply { setPadding(0, Ui.dp(c, 8f), 0, Ui.dp(c, 8f)) })
-		rd.addView(segment(arrayOf("Horizontal (bottom)", "Vertical (right edge)"), if (Store.sliderVertical(c)) 1 else 0) { Store.setSliderVertical(c, it == 1) })
-		rd.addView(Ui.text(c, "Layout for PDFs opened for the first time (the layout button at the top changes the open PDF: layout, page colour, callouts)", 14f).apply { setPadding(0, Ui.dp(c, 12f), 0, Ui.dp(c, 8f)) })
-		rd.addView(segment(arrayOf("Scroll", "Single page", "Two pages"), Store.defaultLayout(c)) { Store.setDefaultLayout(c, it) })
+		rd.addView(Sheets.segment(c, arrayOf("Horizontal (bottom)", "Vertical (right edge)"), if (Store.sliderVertical(c)) 1 else 0) { Store.setSliderVertical(c, it == 1) })
+		rd.addView(Ui.text(c, "Layout for PDFs opened for the first time (the layout button at the top changes the open PDF: layout, page colour)", 14f).apply { setPadding(0, Ui.dp(c, 12f), 0, Ui.dp(c, 8f)) })
+		rd.addView(Sheets.segment(c, arrayOf("Scroll", "Single page", "Two pages"), Store.defaultLayout(c)) { Store.setDefaultLayout(c, it) })
 		rd.addView(View(c), LinearLayout.LayoutParams(1, Ui.dp(c, 8f)))
 		rd.addView(Sheets.switchRow(c, "Hide bars while scrolling", Store.hideBars(c)) { Store.setHideBars(c, it) })
 		rd.addView(Sheets.switchRow(c, "Keep the screen on while reading", Store.keepScreenOn(c)) { Store.setKeepScreenOn(c, it) })
+		rd.addView(Sheets.switchRow(c, "Annotation margin markers", Store.marginMarkers(c)) { Store.setMarginMarkers(c, it) })
 		body.addView(rd)
 
 		/* ---------- notebooks ---------- */
 		body.addView(header("NOTEBOOKS"))
 		val nbc = card()
+		nbc.addView(Ui.text(c, "Default notebook opening mode", 14f))
+		nbc.addView(Sheets.segment(c, arrayOf("Floating popup", "Docked beside PDF"), if (Store.notebookFloating(c)) 0 else 1) { Store.setNotebookFloating(c, it == 0) })
+		nbc.addView(Sheets.switchRow(c, "Hide floating Notebook when touching main PDF", Store.notebookAutoHide(c)) { Store.setNotebookAutoHide(c, it) })
+		nbc.addView(Sheets.switchRow(c, "Direct typing enabled by default", Store.directTyping(c)) { Store.setDirectTyping(c, it) })
 		nbc.addView(Ui.text(c, "Paper for new notebook pages", 14f).apply { setPadding(0, Ui.dp(c, 8f), 0, Ui.dp(c, 8f)) })
-		nbc.addView(segment(Notebooks.PAPERS.toTypedArray(), Store.paper(c)) { Store.setPaper(c, it) })
+		nbc.addView(Sheets.segment(c, Notebooks.PAPERS.toTypedArray(), Store.paper(c)) { Store.setPaper(c, it) })
 		nbc.addView(Ui.text(c, "A book's first notebook is suggested as", 14f).apply { setPadding(0, Ui.dp(c, 12f), 0, Ui.dp(c, 8f)) })
-		nbc.addView(segment(arrayOf("One for the book", "One for its subject"), if (Store.subjectNotebooks(c)) 1 else 0) { Store.setSubjectNotebooks(c, it == 1) })
+		nbc.addView(Sheets.segment(c, arrayOf("One for the book", "One for its subject"), if (Store.subjectNotebooks(c)) 1 else 0) { Store.setSubjectNotebooks(c, it == 1) })
 		nbc.addView(View(c), LinearLayout.LayoutParams(1, Ui.dp(c, 8f)))
-		nbc.addView(Sheets.switchRow(c, "Highlighter: a line down the margin highlights the lines beside it", Store.marginHighlight(c)) { Store.setMarginHighlight(c, it) })
 		body.addView(nbc)
 
 		/* ---------- the bottom bar and the long-press menus ---------- */
-		body.addView(header("BOTTOM BAR"))
-		body.addView(Ui.text(c, "Choose what is in the bar at the bottom of the reading screen, and its order. Everything else is under More.", 13f, Ui.MUTED).apply { setPadding(0, 0, 0, Ui.dp(c, 8f)) })
-		body.addView(card().apply { addView(Sheets.arrange(c, Store.BAR_ITEMS, Store.mainBar(c), 6) { Store.setMainBar(c, it) }) })
-		body.addView(LinearLayout(c).apply { setPadding(0, Ui.dp(c, 8f), 0, 0); addView(Ui.button(c, "Reset", false) { Store.setMainBar(c, Store.BAR_DEFAULT); build() }) })
-
-		body.addView(header("LONG-PRESS MENU"))
-		body.addView(Ui.text(c, "On selected text: the highlight colours always come first; ⋯ holds the rest.", 13f, Ui.MUTED).apply { setPadding(0, 0, 0, Ui.dp(c, 8f)) })
-		body.addView(card().apply { addView(Sheets.arrange(c, Store.TEXT_ITEMS, Store.textMenu(c), 7) { Store.setTextMenu(c, it) }) })
-		body.addView(Ui.text(c, "On an empty place:", 13f, Ui.MUTED).apply { setPadding(0, Ui.dp(c, 14f), 0, Ui.dp(c, 8f)) })
-		body.addView(card().apply { addView(Sheets.arrange(c, Store.EMPTY_ITEMS, Store.emptyMenu(c), 8) { Store.setEmptyMenu(c, it) }) })
-		body.addView(LinearLayout(c).apply { setPadding(0, Ui.dp(c, 8f), 0, 0); addView(Ui.button(c, "Reset menus", false) { Store.setTextMenu(c, Store.TEXT_DEFAULT); Store.setEmptyMenu(c, Store.EMPTY_DEFAULT); build() }) })
+		body.addView(header("TOOLS"))
+		body.addView(Ui.text(c, "Bottom bar: " + Store.mainBar(c).size + " / 6 tools. Also the long-press menus on text and on an empty place.", 13f, Ui.MUTED).apply { setPadding(0, 0, 0, Ui.dp(c, 8f)) })
+		body.addView(card().apply { addView(Sheets.row(c, R.drawable.ic_settings, "Customize Tools") { Tools.open(c) { build() } }) })
 
 		/* ---------- saving ---------- */
-		body.addView(header("SAVING"))
+		body.addView(header("LIBRARY, STORAGE & PERFORMANCE"))
 		val sv = card()
+		sv.addView(Sheets.switchRow(c, "Find new PDFs when Margin opens (Library → ↻ does it any time)", Store.autoScan(c)) { Store.setAutoScan(c, it) })
+		sv.addView(Ui.text(c, "Initial preview batch (pages)", 14f).apply { setPadding(0, Ui.dp(c, 8f), 0, Ui.dp(c, 8f)) })
+		val batches = listOf(30, 60, 100)
+		sv.addView(Sheets.segment(c, batches.map { it.toString() }.toTypedArray(), batches.indexOf(Store.initialRenderBatch(c)).coerceAtLeast(0)) { Store.setInitialRenderBatch(c, batches[it]) })
 		sv.addView(Sheets.switchRow(c, "Save automatically", Store.autoSave(c)) { Store.setAutoSave(c, it) })
 		sv.addView(Ui.text(c, "On: PDFs up to 80 MB are saved a few seconds after each change. Larger PDFs, and all PDFs when this is off, are saved when you switch tabs, close a PDF or leave the app.", 12.5f, Ui.MUTED).apply { setPadding(0, 0, 0, Ui.dp(c, 10f)) })
 		body.addView(sv)
@@ -190,29 +191,6 @@ class SettingsActivity : Activity() {
 			.setNegativeButton("Cancel", null).show()
 	}
 
-	private fun segment(labels: Array<String>, selected: Int, pick: (Int) -> Unit): View {
-		val c = this
-		val row = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; background = Ui.round(Ui.GROUND, Ui.dpf(c, 10f)) }
-		val views = ArrayList<TextView>()
-		fun mark(sel: Int) {
-			for ((i, v) in views.withIndex()) {
-				v.background = if (i == sel) Ui.round(Color.WHITE, Ui.dpf(c, 8f), Ui.dp(c, 1f), Ui.LINE) else null
-				v.setTextColor(if (i == sel) Ui.INK else Ui.MUTED)
-			}
-		}
-		for ((i, l) in labels.withIndex()) {
-			val v = Ui.text(c, l, 13.5f, Ui.MUTED, Ui.SANS_MEDIUM).apply {
-				gravity = Gravity.CENTER
-				setPadding(0, Ui.dp(c, 10f), 0, Ui.dp(c, 10f))
-				isClickable = true
-				setOnClickListener { mark(i); pick(i) }
-			}
-			views.add(v)
-			row.addView(v, LinearLayout.LayoutParams(0, Ui.WRAP, 1f).apply { setMargins(Ui.dp(c, 3f), Ui.dp(c, 3f), Ui.dp(c, 3f), Ui.dp(c, 3f)) })
-		}
-		mark(selected)
-		return row
-	}
 
 	private fun pickColour(initial: Int, done: (Int) -> Unit) = Sheets.pickColour(this, "Choose a colour", initial, done)
 }

@@ -26,6 +26,30 @@ import android.widget.Toast
 /** Bottom sheets and small dialogs in the canvas style. */
 object Sheets {
 
+	fun segment(c: Context, labels: Array<String>, selected: Int, pick: (Int) -> Unit): View {
+		val row = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; background = Ui.round(Ui.GROUND, Ui.dpf(c, 10f)) }
+		val views = ArrayList<TextView>()
+		fun mark(sel: Int) {
+			for ((i, v) in views.withIndex()) {
+				v.background = if (i == sel) Ui.round(Color.WHITE, Ui.dpf(c, 8f), Ui.dp(c, 1f), Ui.LINE) else null
+				v.setTextColor(if (i == sel) Ui.INK else Ui.MUTED)
+			}
+		}
+		for ((i, l) in labels.withIndex()) {
+			val v = Ui.text(c, l, 13.5f, Ui.MUTED, Ui.SANS_MEDIUM).apply {
+				gravity = Gravity.CENTER
+				setPadding(0, Ui.dp(c, 10f), 0, Ui.dp(c, 10f))
+				isClickable = true
+				setOnClickListener { mark(i); pick(i) }
+			}
+			views.add(v)
+			row.addView(v, LinearLayout.LayoutParams(0, Ui.WRAP, 1f).apply { setMargins(Ui.dp(c, 3f), Ui.dp(c, 3f), Ui.dp(c, 3f), Ui.dp(c, 3f)) })
+		}
+		mark(selected)
+		return row
+	}
+
+
 	/** A sheet that slides up from the bottom, with a title and any content. */
 	fun bottom(a: Activity, title: String, content: View): Dialog {
 		val d = Dialog(a)

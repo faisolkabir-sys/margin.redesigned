@@ -75,6 +75,10 @@ class Book(
 	var subjectManual: Boolean = false,
 	/** Title, subject and keywords written inside the PDF (read once, for sorting by subject). */
 	var meta: String = "",
+	var evenCrop: Boolean = false,
+	var cropPages: String = "", // legacy
+	var oddManualCrop: String = "",
+	var evenManualCrop: String = "",
 ) {
 	/** The file is gone from its place (only known for files found by Update library). */
 	val isMissing: Boolean get() = uri.startsWith("file://") && !java.io.File(android.net.Uri.parse(uri).path ?: "").exists()
@@ -90,13 +94,15 @@ class Book(
 		.put("fav", fav).put("notes", notes).put("colour", colour)
 		.put("layout", layout).put("crop", crop).put("finished", finished)
 			.put("folder", folder).put("subject", subject).put("subjectManual", subjectManual).put("meta", meta)
+		.put("evenCrop", evenCrop).put("cropPages", cropPages).put("oddManualCrop", oddManualCrop).put("evenManualCrop", evenManualCrop)
 
 	companion object {
 		fun from(j: JSONObject) = Book(
 			j.optString("key"), j.optString("uri"), j.optString("name"), j.optLong("size", -1),
 			j.optInt("page"), j.optInt("pages"), j.optLong("opened"), j.optBoolean("fav"),
 			j.optInt("notes"), j.optInt("colour", -1), j.optInt("layout", -1), j.optBoolean("crop"), j.optBoolean("finished"),
-			j.optString("folder"), j.optString("subject"), j.optBoolean("subjectManual"), j.optString("meta")
+			j.optString("folder"), j.optString("subject"), j.optBoolean("subjectManual"), j.optString("meta"),
+			j.optBoolean("evenCrop"), j.optString("cropPages"), j.optString("oddManualCrop"), j.optString("evenManualCrop")
 		)
 	}
 }
@@ -346,9 +352,9 @@ object Store {
 		prefs(ctx).edit().putString("stamps", a.toString()).apply()
 	}
 
-	/* ---------- callout labels and styles ---------- */
+	/* ---------- labels (kept so labels on existing notes still filter) ---------- */
 
-	/** A label shown on a callout ("Exam", "Tip"…), with its colour. */
+	/** A label ("Exam", "Tip"…), with its colour. */
 	class Tag(val name: String, val colour: Int)
 
 	val TAGS_DEFAULT = listOf(Tag("Definition", 0xFF1E5EFF.toInt()), Tag("Exam", 0xFFD7263D.toInt()), Tag("Tip 💡", 0xFFE08A00.toInt()),
@@ -366,44 +372,6 @@ object Store {
 		prefs(ctx).edit().putString("tags", a.toString()).apply()
 	}
 
-	/** A callout style: design, colours, font, line and label together, applied in one tap. */
-	class Preset(val name: String, val design: Int, val colour: Int, val font: Int, val lineKind: Int, val tipStyle: Int,
-		val head: Int, val lineW: Int, val dashed: Boolean, val solid: Boolean, val tag: String, val tagColour: Int) {
-		fun json(): JSONObject = JSONObject().put("n", name).put("d", design).put("c", colour).put("f", font).put("lk", lineKind)
-			.put("ts", tipStyle).put("hd", head).put("lw", lineW).put("da", dashed).put("so", solid).put("tg", tag).put("tc", tagColour)
-		companion object {
-			fun parse(o: JSONObject) = Preset(o.getString("n"), o.optInt("d"), o.optInt("c"), o.optInt("f"), o.optInt("lk"), o.optInt("ts"),
-				o.optInt("hd", 1), o.optInt("lw", 1), o.optBoolean("da"), o.optBoolean("so"), o.optString("tg"), o.optInt("tc"))
-		}
-	}
-
-	val PRESETS_BUILTIN = listOf(
-		Preset("Clean", 3, 0xFF1E5EFF.toInt(), 0, 0, 0, 1, 1, false, false, "", 0),
-		Preset("Comic", 5, 0xFF1C1B19.toInt(), 1, 1, 0, 1, 1, false, true, "", 0),
-		Preset("Exam", 7, 0xFFD7263D.toInt(), 0, 1, 0, 2, 2, false, false, "Exam", 0xFFD7263D.toInt()),
-		Preset("Tip", 9, 0xFFFFC21A.toInt(), 1, 0, 1, 1, 1, false, true, "Tip 💡", 0xFFE08A00.toInt()),
-	)
-
-	fun presets(ctx: Context): MutableList<Preset> {
-		val out = ArrayList<Preset>()
-		try { val a = JSONArray(prefs(ctx).getString("presets", "[]")); for (i in 0 until a.length()) out.add(Preset.parse(a.getJSONObject(i))) } catch (_: Throwable) { }
-		return out
-	}
-
-	fun setPresets(ctx: Context, l: List<Preset>) {
-		val a = JSONArray(); for (x in l) a.put(x.json())
-		prefs(ctx).edit().putString("presets", a.toString()).apply()
-	}
-
-	/** The look of the next new callout's line (kind, end, size, thickness, dashed). */
-	fun lineLook(ctx: Context): IntArray {
-		val p = prefs(ctx)
-		return intArrayOf(p.getInt("ll_kind", 0), p.getInt("ll_tip", 0), p.getInt("ll_head", 1), p.getInt("ll_w", 1), p.getInt("ll_dash", 0))
-	}
-
-	fun setLineLook(ctx: Context, o: Obj) = prefs(ctx).edit().putInt("ll_kind", o.lineKind).putInt("ll_tip", o.tipStyle).putInt("ll_head", o.head)
-		.putInt("ll_w", o.lineW).putInt("ll_dash", if (o.dashed) 1 else 0).apply()
-
 	/** Page slider: false along the bottom, true down the right edge. */
 	fun sliderVertical(ctx: Context) = prefs(ctx).getBoolean("sliderVertical", false)
 	fun setSliderVertical(ctx: Context, v: Boolean) = prefs(ctx).edit().putBoolean("sliderVertical", v).apply()
@@ -413,24 +381,15 @@ object Store {
 	fun setStampH(ctx: Context, v: Float) = prefs(ctx).edit().putFloat("stampH", v.coerceIn(10f, 160f)).apply()
 
 	/** Sticky-note icon size for new notes, in points (20 standard). */
-	fun noteSize(ctx: Context) = prefs(ctx).getInt("noteSize", 20)
+	fun noteSize(ctx: Context) = prefs(ctx).getInt("noteSize", 40)
 	fun setNoteSize(ctx: Context, v: Int) = prefs(ctx).edit().putInt("noteSize", v).apply()
 
-	fun calloutDesign(ctx: Context) = prefs(ctx).getInt("calloutDesign2", 3)
-	fun setCalloutDesign(ctx: Context, v: Int) = prefs(ctx).edit().putInt("calloutDesign2", v).apply()
-
-	/* ---------- remembered looks for new text (per kind: "callout", "textbox", "typewriter", "note") ---------- */
+	/* ---------- remembered looks for new text (per kind: "textbox", "typewriter", "note") ---------- */
 
 	fun lastStyle(ctx: Context, kind: String): TextStyle? = TextStyle.parse(prefs(ctx).getString("st_" + kind, null))
 	fun setLastStyle(ctx: Context, kind: String, st: TextStyle) = prefs(ctx).edit().putString("st_" + kind, st.base().json()).apply()
 	fun lastSolid(ctx: Context, kind: String) = prefs(ctx).getBoolean("so_" + kind, false)
 	fun setLastSolid(ctx: Context, kind: String, v: Boolean) = prefs(ctx).edit().putBoolean("so_" + kind, v).apply()
-	fun tipStyle(ctx: Context) = prefs(ctx).getInt("tipStyle", 0)
-	fun setTipStyle(ctx: Context, v: Int) = prefs(ctx).edit().putInt("tipStyle", v).apply()
-
-	/** How callouts show in Margin: 0 full (the default), 1 compact (a small mark). */
-	fun calloutView(ctx: Context) = prefs(ctx).getInt("calloutView", 0).let { if (it == 1) 1 else 0 }
-	fun setCalloutView(ctx: Context, v: Int) = prefs(ctx).edit().putInt("calloutView", v).apply()
 
 	/** Text colours the user added to the palette. */
 	fun textColours(ctx: Context): MutableList<Int> = intList(ctx, "textColours")
@@ -469,21 +428,39 @@ object Store {
 
 	/* ---------- the bottom bar and the long-press menus, arranged in Settings ---------- */
 
+	fun initialRenderBatch(ctx: Context) = prefs(ctx).getInt("initialRenderBatch", 30).coerceIn(30, 100)
+	fun setInitialRenderBatch(ctx: Context, count: Int) = prefs(ctx).edit().putInt("initialRenderBatch", count.coerceIn(30, 100)).apply()
+	fun marginMarkers(ctx: Context) = prefs(ctx).getBoolean("marginMarkers", true)
+	fun setMarginMarkers(ctx: Context, value: Boolean) = prefs(ctx).edit().putBoolean("marginMarkers", value).apply()
+	fun notebookFloating(ctx: Context) = prefs(ctx).getBoolean("notebookFloating", true)
+	fun setNotebookFloating(ctx: Context, value: Boolean) = prefs(ctx).edit().putBoolean("notebookFloating", value).apply()
+	fun notebookAutoHide(ctx: Context) = prefs(ctx).getBoolean("notebookAutoHide", true)
+	fun setNotebookAutoHide(ctx: Context, value: Boolean) = prefs(ctx).edit().putBoolean("notebookAutoHide", value).apply()
+	fun directTyping(ctx: Context) = prefs(ctx).getBoolean("directTyping", true)
+	fun setDirectTyping(ctx: Context, value: Boolean) = prefs(ctx).edit().putBoolean("directTyping", value).apply()
+	fun bookmarkedPages(ctx: Context, key: String): Set<Int> = prefs(ctx).getString("bookmarks:" + key, "").orEmpty().split(',').mapNotNull { it.toIntOrNull() }.filter { it >= 0 }.toSet()
+	fun toggleBookmark(ctx: Context, key: String, page: Int): Boolean {
+		val pages = bookmarkedPages(ctx, key).toMutableSet()
+		val added = if (pages.remove(page)) false else { pages.add(page); true }
+		prefs(ctx).edit().putString("bookmarks:" + key, pages.sorted().joinToString(",")).apply()
+		return added
+	}
+
 	/** Everything that can be in the bottom bar (More is always last and is not listed). */
-	val BAR_ITEMS = listOf("contents", "highlighter", "pen", "note", "notebook", "callout", "textbox", "typewriter", "picture", "stamp", "file", "capture", "goto", "search", "undo")
+	val BAR_ITEMS = listOf("contents", "highlighter", "pen", "note", "notebook", "textbox", "typewriter", "picture", "stamp", "file", "capture", "goto", "search", "undo")
 	val BAR_DEFAULT = listOf("contents", "highlighter", "pen", "note", "notebook")
 
 	/** Long-press on selected text (the colours always come first). */
-	val TEXT_ITEMS = listOf("tonote", "underline", "strike", "squiggly", "note", "callout", "copy", "copylink", "share", "search")
-	val TEXT_DEFAULT = listOf("tonote", "underline", "strike", "squiggly", "note", "callout", "copy")
+	val TEXT_ITEMS = listOf("tonote", "underline", "strike", "squiggly", "note", "copy", "copylink", "share", "search", "bookmark", "capture")
+	val TEXT_DEFAULT = listOf("tonote", "underline", "strike", "squiggly", "note", "copy")
 
 	/** Long-press on an empty place. */
-	val EMPTY_ITEMS = listOf("note", "callout", "textbox", "typewriter", "picture", "file", "stamp", "copylink")
-	val EMPTY_DEFAULT = listOf("note", "callout", "textbox", "typewriter", "picture", "file", "stamp")
+	val EMPTY_ITEMS = listOf("note", "textbox", "typewriter", "picture", "file", "stamp", "copylink", "capture")
+	val EMPTY_DEFAULT = listOf("note", "textbox", "typewriter", "picture", "file", "stamp")
 
 	private fun strList(ctx: Context, key: String, all: List<String>, def: List<String>): List<String> {
 		val s = prefs(ctx).getString(key, null) ?: return def
-		return try { val a = JSONArray(s); (0 until a.length()).map { a.getString(it) }.filter { it in all } } catch (_: Throwable) { def }
+		return try { val a = JSONArray(s); (0 until a.length()).map { a.getString(it) }.filter { it in all }.distinct() } catch (_: Throwable) { def }
 	}
 
 	private fun setStrList(ctx: Context, key: String, l: List<String>) {
@@ -503,15 +480,16 @@ object Store {
 	}
 
 	fun mainBar(ctx: Context) = with10(ctx, "mainBar", strList(ctx, "mainBar", BAR_ITEMS, BAR_DEFAULT), "notebook", 4)
-	fun setMainBar(ctx: Context, l: List<String>) = setStrList(ctx, "mainBar", l)
+	fun setMainBar(ctx: Context, l: List<String>) = setStrList(ctx, "mainBar", l.filter { it in BAR_ITEMS }.distinct())
 	fun textMenu(ctx: Context) = with10(ctx, "textMenu", strList(ctx, "textMenu", TEXT_ITEMS, TEXT_DEFAULT), "tonote", 0)
-	fun setTextMenu(ctx: Context, l: List<String>) = setStrList(ctx, "textMenu", l)
+	fun setTextMenu(ctx: Context, l: List<String>) = setStrList(ctx, "textMenu", l.filter { it in TEXT_ITEMS }.distinct())
 	fun emptyMenu(ctx: Context) = strList(ctx, "emptyMenu", EMPTY_ITEMS, EMPTY_DEFAULT)
-	fun setEmptyMenu(ctx: Context, l: List<String>) = setStrList(ctx, "emptyMenu", l)
+	fun setEmptyMenu(ctx: Context, l: List<String>) = setStrList(ctx, "emptyMenu", l.filter { it in EMPTY_ITEMS }.distinct())
 
 	/** What each item is called (bar, menus, Settings). */
 	fun itemLabel(id: String): String = when (id) {
-		"contents" -> "Contents"; "highlighter" -> "Highlighter"; "pen" -> "Pen"; "note" -> "Note"; "callout" -> "Callout"
+		"gesture" -> "Gesture select"; "bookmark" -> "Bookmark page"
+		"contents" -> "Contents"; "highlighter" -> "Highlighter"; "pen" -> "Pen"; "note" -> "Note"
 		"textbox" -> "Text box"; "typewriter" -> "Typewriter"; "picture" -> "Picture"; "stamp" -> "Stamp"; "file" -> "File"
 		"capture" -> "Capture"; "goto" -> "Go to page"; "search" -> "Search"; "undo" -> "Undo"
 		"underline" -> "Underline"; "strike" -> "Strike-out"; "squiggly" -> "Squiggly"; "copy" -> "Copy"
@@ -520,8 +498,9 @@ object Store {
 	}
 
 	fun itemIcon(id: String): Int = when (id) {
+		"gesture" -> R.drawable.ic_gesture_select; "bookmark" -> R.drawable.ic_star
 		"contents" -> R.drawable.ic_outline; "highlighter" -> R.drawable.ic_highlighter; "pen" -> R.drawable.ic_pen
-		"note" -> R.drawable.ic_note; "callout" -> R.drawable.ic_callout; "textbox" -> R.drawable.ic_textbox
+		"note" -> R.drawable.ic_note; "textbox" -> R.drawable.ic_textbox
 		"typewriter" -> R.drawable.ic_type; "picture" -> R.drawable.ic_image; "stamp" -> R.drawable.ic_stamp
 		"file" -> R.drawable.ic_attach; "capture" -> R.drawable.ic_crop; "goto" -> R.drawable.ic_goto
 		"search" -> R.drawable.ic_search; "undo" -> R.drawable.ic_undo; "copy" -> R.drawable.ic_copy
@@ -547,27 +526,27 @@ object Store {
 	/* ---------- notebooks ---------- */
 
 	/** A notebook: its own PDF in Margin's folder. [subject] notebooks take notes from several books. */
-	class Notebook(val id: String, var name: String, var subject: Boolean, var page: Int = 0)
+	class Notebook(val id: String, var name: String, var subject: Boolean, var page: Int = 0, var folder: String = "", var path: String = "", var bookKey: String = "")
 
 	fun notebooks(ctx: Context): MutableList<Notebook> {
 		val out = ArrayList<Notebook>()
 		try {
 			val a = JSONArray(prefs(ctx).getString("notebooks", "[]"))
-			for (i in 0 until a.length()) { val o = a.getJSONObject(i); out.add(Notebook(o.getString("id"), o.getString("n"), o.optBoolean("s"), o.optInt("p"))) }
+			for (i in 0 until a.length()) { val o = a.getJSONObject(i); out.add(Notebook(o.getString("id"), o.getString("n"), o.optBoolean("s"), o.optInt("p"), o.optString("folder"), o.optString("path"), o.optString("bookKey"))) }
 		} catch (_: Throwable) { }
 		return out
 	}
 
 	fun setNotebooks(ctx: Context, l: List<Notebook>) {
 		val a = JSONArray()
-		for (x in l) a.put(JSONObject().put("id", x.id).put("n", x.name).put("s", x.subject).put("p", x.page))
+		for (x in l) a.put(JSONObject().put("id", x.id).put("n", x.name).put("s", x.subject).put("p", x.page).put("folder", x.folder).put("path", x.path).put("bookKey", x.bookKey))
 		prefs(ctx).edit().putString("notebooks", a.toString()).apply()
 	}
 
 	fun putNotebook(ctx: Context, nb: Notebook) {
 		val l = notebooks(ctx)
 		val i = l.indexOfFirst { it.id == nb.id }
-		if (i >= 0) l[i] = nb else l.add(nb)
+		if (i >= 0) { if (nb.path.isBlank()) nb.path = l[i].path; l[i] = nb } else l.add(nb)
 		setNotebooks(ctx, l)
 	}
 
@@ -584,6 +563,13 @@ object Store {
 	fun setSubjectNotebooks(ctx: Context, v: Boolean) = prefs(ctx).edit().putBoolean("nbSubject", v).apply()
 
 	/** How wide the docked notebook is (part of the screen). */
+	fun floatWidth(ctx: Context) = prefs(ctx).getFloat("nbFloatW", .54f)
+	fun floatHeight(ctx: Context) = prefs(ctx).getFloat("nbFloatH", .65f)
+	fun floatX(ctx: Context) = prefs(ctx).getFloat("nbFloatX", Float.NaN)
+	fun floatY(ctx: Context) = prefs(ctx).getFloat("nbFloatY", Float.NaN)
+	fun setFloatSize(ctx: Context, w: Float, h: Float) { prefs(ctx).edit().putFloat("nbFloatW", w).putFloat("nbFloatH", h).apply() }
+	fun setFloatPosition(ctx: Context, x: Float, y: Float) { prefs(ctx).edit().putFloat("nbFloatX", x).putFloat("nbFloatY", y).apply() }
+
 	fun notebookWidth(ctx: Context) = prefs(ctx).getFloat("nbW", 0.45f)
 	fun setNotebookWidth(ctx: Context, v: Float) = prefs(ctx).edit().putFloat("nbW", v).apply()
 

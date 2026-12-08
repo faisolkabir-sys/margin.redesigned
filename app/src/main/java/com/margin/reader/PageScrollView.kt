@@ -63,7 +63,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		fun onEditSelected()
 	}
 
-	enum class Tool { NONE, HIGHLIGHTER, PEN, HPEN, SHAPE, ERASER, NOTE, PLACE }
+	enum class Tool { NONE, HIGHLIGHTER, PEN, HPEN, SHAPE, ERASER, NOTE, PLACE, SELECT }
 
 	/** What a tab keeps while another tab is on screen. */
 	class Parked(
@@ -80,6 +80,14 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	var screenDy = 0f
 	/** A finger went down on this view (the reader makes it the active one). */
 	var onTouchStart: (() -> Unit)? = null
+	var onBlankTap: ((Int, Float, Float) -> Boolean)? = null
+	var readOnly = false
+	var marginMarkers = true
+		set(value) {
+			if (field == value) return
+			field = value
+			invalidate() // Navigation overlays must never resize the PDF canvas.
+		}
 	/** Highlighter: a line down the margin highlights the lines beside it. */
 	var marginHighlight = true
 	/** Places taken into a notebook: small corner marks; a tap on one calls [onMarkTap] with its index. */
@@ -101,6 +109,10 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		private set
 	var crop = false
 		private set
+	private var evenCrop = false
+	private var cropSelection: Set<Int>? = null
+	private var oddManual = ""
+	private var evenManual = ""
 	private var n = 0
 	/** Each page's box on the "base" plane (pixels at zoom 1): l, t, r, b. */
 	private var pr = FloatArray(0)
@@ -129,6 +141,10 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	private class Patch(val bm: Bitmap, val zoom: Float, val base: RectF)
 
 	private val thumbs = BitmapLru(36)
+	private val warmed = BitmapLru(100, 5L * 1024 * 1024)
+	private var warmSeen = BooleanArray(0)
+	private var warmCursor = 0
+	private var warmEnabled = true
 	private val fulls = BitmapLru(6)
 	private val patches = HashMap<Int, Patch>()
 	private val jobs = HashMap<String, PdfEngine.RenderJob>()
@@ -214,7 +230,20 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	private var moveDx = 0f
 	private var moveDy = 0f
 	private var editObj: Obj? = null
+	private var extraAnchorIndex = -1
 	private var multiTouch = false
+	/** A stylus has touched the screen: from then on a finger scrolls and only the stylus draws. */
+	private var stylusSeen = false
+	/** This finger sequence navigates even though a drawing tool is active (stylus-only drawing). */
+	private var fingerNav = false
+	/** One-finger scroll with a tool active: 0 undecided, 1 horizontal, 2 vertical. */
+	private var axisLock = 0
+	private var lastFocusX = 0f
+	private var lastFocusY = 0f
+	/** The current one-finger sequence started an annotation; suppress navigation until a second finger arrives. */
+	private var annotationGesture = false
+	/** Annotation taps are handled by ownUp(), not by the navigation tap recognizer. */
+	private var suppressGestureTap = false
 
 	/** Set while the page slider is dragged: only previews are drawn. */
 	var fastMode = false
@@ -257,12 +286,18 @@ class PageScrollView(ctx: Context) : View(ctx) {
 
 	/* ---------- documents (tabs) ---------- */
 
-	fun show(e: PdfEngine, startPage: Int, frac: Float, parked: Parked?, layout: Int, cropMargins: Boolean) {
+	fun show(e: PdfEngine, startPage: Int, frac: Float, parked: Parked?, layout: Int, cropMargins: Boolean, even: Boolean = false, selectedPages: Set<Int>? = null, odd: String = "", evenTemplate: String = "") {
 		clearAll()
+		oddManual = odd; evenManual = evenTemplate
 		engine = e
 		n = e.pageCount
 		layoutMode = layout
 		crop = cropMargins
+		evenCrop = even
+		cropSelection = selectedPages
+		warmSeen = BooleanArray(n)
+		warmCursor = startPage.coerceIn(0, maxOf(0, n - 1))
+		warmEnabled = true
 		zoom = parked?.zoom ?: 1f
 		offX = parked?.offX ?: 0f
 		pendingPage = (parked?.page ?: startPage).coerceIn(0, maxOf(0, n - 1))
@@ -297,6 +332,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		for (j in jobs.values) j.cancel()
 		jobs.clear()
 		thumbs.clear()
+		warmed.clear(); warmSeen = BooleanArray(0)
 		fulls.clear()
 		dropPatches()
 		staleT.clear(); staleF.clear(); staleP.clear()
@@ -323,12 +359,17 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	fun sizesChanged() = relayout()
 
 	/** Changes layout or crop margins, staying on the same page. */
-	fun setLayout(mode: Int, cropMargins: Boolean) {
-		if (mode == layoutMode && cropMargins == crop) return
+	fun setLayout(mode: Int, cropMargins: Boolean, even: Boolean = evenCrop, selectedPages: Set<Int>? = cropSelection) {
+		if (mode == layoutMode && cropMargins == crop && even == evenCrop && selectedPages == cropSelection) return
+		evenCrop = even
+		cropSelection = selectedPages
 		val p = page
 		layoutMode = mode
 		// Margins are measured from the small previews: draw them again when cropping is turned on.
 		if (cropMargins && !crop) thumbs.clear()
+		if (cropMargins) engine?.let { e ->
+			for (i in 0 until n) if (selectedPages?.contains(i) != false && !e.crops.containsKey(i)) thumbs.get(i)?.let { e.crops[i] = findMargins(it) }
+		}
 		crop = cropMargins
 		zoom = 1f
 		pendingPage = p
@@ -347,7 +388,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		penWidth = width
 		if (t != Tool.NONE) clearSelection()
 		if (t == Tool.ERASER || t == Tool.PEN || t == Tool.HPEN || t == Tool.SHAPE || t == Tool.HIGHLIGHTER) { val (a, b) = visibleRange(); for (i in a..b) if (!annotAsked.contains(i)) engine?.let { e -> annotAsked.add(i); e.annots(i) { ls -> if (engine === e) annots[i] = ls } } }
-		if (t == Tool.HIGHLIGHTER) { val (a, b) = visibleRange(); for (i in a..b) needText(i) }
+		if (t == Tool.HIGHLIGHTER || t == Tool.SELECT) { val (a, b) = visibleRange(); for (i in a..b) needText(i) }
 		invalidate()
 	}
 
@@ -387,9 +428,15 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			0f, 0f, 0f, 1f, 0f))
 	}
 
+	fun resumePreviews() {
+		if (!warmEnabled) { warmEnabled = true; warmSeen = BooleanArray(n); warmCursor = page.coerceIn(0, maxOf(0, n - 1)); schedule() }
+	}
+
 	fun trim() {
 		val (a, b) = visibleRange()
 		thumbs.keepOnly(a - 1, b + 1)
+		warmEnabled = false; warmed.clear()
+		jobs.entries.filter { it.key.startsWith("w") }.forEach { jobs.remove(it.key)?.cancel() }
 		fulls.keepOnly(a, b)
 	}
 
@@ -425,7 +472,9 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	}
 
 	private fun markStale(page: Int) {
-		for (k in listOf("t$page", "f$page", "p$page")) jobs.remove(k)?.cancel()
+		for (k in listOf("t$page", "f$page", "p$page", "w$page")) jobs.remove(k)?.cancel()
+		warmed.take(page)?.recycle()
+		if (page in warmSeen.indices) warmSeen[page] = false
 		staleT.add(page); staleF.add(page); staleP.add(page)
 	}
 
@@ -440,21 +489,33 @@ class PageScrollView(ctx: Context) : View(ctx) {
 
 	/* ---------- layout ---------- */
 
+	fun setManualCrop(odd: String, even: String) {
+		oddManual = odd; evenManual = even
+		cropSelection = null; evenCrop = false
+		crop = true
+		fulls.clear(); dropPatches()
+		for ((key, job) in jobs) if (!key.startsWith("t")) { job.cancel(); if (key.startsWith("w") && job.page in warmSeen.indices) warmSeen[job.page] = false }
+		jobs.keys.removeAll { !it.startsWith("t") }
+		laidW = 0
+		relayout(); invalidate(); schedule()
+	}
+
 	private fun crBox(i: Int, e: PdfEngine): RectF {
 		val ox = e.originX[i]; val oy = e.originY[i]; val w = e.widths[i]; val h = e.heights[i]
-		if (!crop) return RectF(ox, oy, ox + w, oy + h)
-		val f = e.crops[i] ?: guessCrop(e) ?: return RectF(ox, oy, ox + w, oy + h)
+		if (!crop || (cropSelection?.contains(i) == false)) return RectF(ox, oy, ox + w, oy + h)
+		if (oddManual.isNotEmpty() || evenManual.isNotEmpty()) {
+			val f = CropEditor.decode(if (i % 2 == 0) oddManual else evenManual)
+			return RectF(ox + f.left*w, oy+f.top*h, ox+f.right*w, oy+f.bottom*h)
+		}
+		val f = RectF(e.crops[i] ?: return RectF(ox, oy, ox + w, oy + h))
+		if (evenCrop) {
+			val side = minOf(f.left, 1f - f.right).coerceIn(0f, 0.3f)
+			val vertical = minOf(f.top, 1f - f.bottom).coerceIn(0f, 0.3f)
+			f.set(side, vertical, 1f - side, 1f - vertical)
+		}
 		return RectF(ox + f.left * w, oy + f.top * h, ox + f.right * w, oy + f.bottom * h)
 	}
 
-	/** Pages whose margins aren't measured yet use the average of those that are. */
-	private fun guessCrop(e: PdfEngine): RectF? {
-		if (e.crops.isEmpty()) return null
-		val r = RectF()
-		for (f in e.crops.values) { r.left += f.left; r.top += f.top; r.right += f.right; r.bottom += f.bottom }
-		val k = e.crops.size.toFloat()
-		return RectF(r.left / k, r.top / k, r.right / k, r.bottom / k)
-	}
 
 	private fun relayout() {
 		val e = engine ?: return
@@ -470,7 +531,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		val W = width.toFloat()
 		val H = height.toFloat()
 		if (laidW != width || laidH != height) {
-			if (laidW != 0) { fulls.clear(); dropPatches(); for ((k, j) in jobs) if (!k.startsWith("t")) j.cancel(); jobs.keys.removeAll { !it.startsWith("t") } }
+			if (laidW != 0) { fulls.clear(); dropPatches(); for ((k, j) in jobs) if (!k.startsWith("t")) { j.cancel(); if (k.startsWith("w") && j.page in warmSeen.indices) warmSeen[j.page] = false }; jobs.keys.removeAll { !it.startsWith("t") } }
 			laidW = width; laidH = height
 		}
 		if (pr.size != n * 4) { pr = FloatArray(n * 4); ps = FloatArray(n); cr = FloatArray(n * 4) }
@@ -492,7 +553,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				contentH = maxOf(0f, y - gap)
 			}
 			Store.SINGLE -> {
-				for (i in 0 until n) fitInto(i, i * W + gap, gap, W - 2 * gap, H - 2 * gap, 0)
+				for (i in 0 until n) fitInto(i, i * W + gap, gap, maxOf(1f, W - 2 * gap), H - 2 * gap, 0)
 				contentW = n * W
 				contentH = H
 			}
@@ -503,9 +564,9 @@ class PageScrollView(ctx: Context) : View(ctx) {
 					val b = a + 1
 					val half = (W - 3 * gap) / 2f
 					if (b < n) {
-						fitInto(a, k * W + gap, gap, half, H - 2 * gap, 1)
-						fitInto(b, k * W + 2 * gap + half, gap, half, H - 2 * gap, -1)
-					} else fitInto(a, k * W + gap, gap, W - 2 * gap, H - 2 * gap, 0)
+						fitInto(a, k * W + gap, gap, maxOf(1f, half), H - 2 * gap, 1)
+						fitInto(b, k * W + 2 * gap + half, gap, maxOf(1f, half), H - 2 * gap, -1)
+					} else fitInto(a, k * W + gap, gap, maxOf(1f, W - 2 * gap), H - 2 * gap, 0)
 				}
 				contentW = slots * W
 				contentH = H
@@ -715,6 +776,20 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		postOnAnimation { schedulePosted = false; request() }
 	}
 
+	/** A panel thumbnail can reuse compatible pixels without sharing ownership with the recycling LRU. */
+	fun copyPreview(page: Int, targetWidth: Int): Bitmap? {
+		val source = (if (page !in staleT) thumbs.get(page) else null)
+			?.takeIf { it.width >= targetWidth }
+			?: (if (page !in staleF) fulls.get(page) else null)?.takeIf { it.width >= targetWidth }
+			?: warmed.get(page)?.takeIf { it.width >= targetWidth }
+			?: return null
+		return try {
+			val h = maxOf(1, Math.round(source.height.toFloat() * targetWidth / source.width))
+			if (source.width == targetWidth) source.copy(Bitmap.Config.ARGB_8888, false)
+			else Bitmap.createScaledBitmap(source, targetWidth, h, true)
+		} catch (_: Throwable) { null }
+	}
+
 	/** Width in pixels of page i's whole picture at zoom 1. */
 	private fun fullW(i: Int, e: PdfEngine) = maxOf(1, Math.round(e.widths[i] * ps[i]))
 
@@ -729,11 +804,12 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			val en = it.next()
 			val pg = en.value.page
 			val keep = when (en.key[0]) {
+				'w' -> warmEnabled && !fast
 				't' -> pg in (a - 2)..(b + 2)
 				'f' -> pg in (a - 2)..(b + 2) && !fast
 				else -> pg in a..b && zoom > 1.05f && settled
 			}
-			if (!keep) { en.value.cancel(); it.remove() }
+			if (!keep) { if (en.key.startsWith("w") && pg in warmSeen.indices) warmSeen[pg] = false; en.value.cancel(); it.remove() }
 		}
 
 		val thumbW = maxOf(160, width / 4)
@@ -743,7 +819,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			val per = pagesPerScreen
 			for (i in (b + 1)..(b + per)) if (i < n) { ask("t", i, thumbW, PdfEngine.P_PREFETCH); ask("f", i, fullW(i, e), PdfEngine.P_PREFETCH_SHARP) }
 			for (i in (a - per) until a) if (i >= 0) ask("t", i, thumbW, PdfEngine.P_PREFETCH)
-			if (tool == Tool.HIGHLIGHTER) for (i in a..b) needText(i)
+			if (tool == Tool.HIGHLIGHTER || tool == Tool.SELECT) for (i in a..b) needText(i)
 			for (i in a..b) {
 				if (linkAsked.add(i)) e.links(i) { ls -> if (engine === e) links[i] = ls }
 				if (e.isPdf && annotAsked.add(i)) {
@@ -795,9 +871,42 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				e.post(job)
 			}
 		}
+		if (!fast && firstShown) warmNext(e, a)
 		if (zoom <= 1.05f && patches.isNotEmpty()) dropPatches()
 		val gone = patches.keys.filter { it !in a..b }
 		for (k in gone) patches.remove(k)?.bm?.recycle()
+	}
+
+	/** One tiny background preview at a time. Visible jobs always outrank it. */
+	private fun warmNext(e: PdfEngine, a: Int) {
+		if (!warmEnabled || !isShown || warmSeen.size != n || jobs.keys.any { it.startsWith("w") }) return
+		val batch = Store.initialRenderBatch(context)
+		val start = a.coerceIn(0, n - 1)
+		val priorityEnd = minOf(n, start + batch)
+		var page = (start until priorityEnd).firstOrNull { !warmSeen[it] } ?: -1
+		if (page < 0) {
+			var scanned = 0
+			while (scanned < n) {
+				val i = warmCursor
+				warmCursor = (warmCursor + 1) % n
+				scanned++
+				if (!warmSeen[i]) { page = i; break }
+			}
+		}
+		if (page < 0) return
+		val i = page
+		val priority = if (i in start until priorityEnd) PdfEngine.P_PREFETCH_SHARP + 1 else PdfEngine.P_BACKGROUND + 1
+		warmSeen[i] = true
+		if (thumbs.get(i) != null || fulls.get(i) != null || jobs.containsKey("t$i") || jobs.containsKey("f$i")) { schedule(); return }
+		val key = "w$i"
+		val job = e.RenderJob(i, 96, null, priority) { j, bm ->
+			if (jobs[key] !== j || engine !== e) { bm?.recycle(); return@RenderJob }
+			jobs.remove(key)
+			if (bm != null) { warmed.put(i, bm); if (e.noteSize(j)) relayout(); invalidate() }
+			schedule()
+		}
+		jobs[key] = job
+		e.post(job)
 	}
 
 	private fun ask(kind: String, i: Int, w: Int, prio: Int) {
@@ -806,23 +915,25 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		if (jobs.containsKey(key)) return
 		if (kind == "t" && thumbs.get(i) != null && i !in staleT) return
 		if (kind == "f" && fulls.get(i)?.width == w && i !in staleF) return
+		if (jobs.remove("w$i")?.let { it.cancel(); true } == true && i in warmSeen.indices) warmSeen[i] = false
 		val job = e.RenderJob(i, w, null, prio) { j, bm ->
-			if (jobs[key] === j) jobs.remove(key)
+			if (jobs[key] !== j || engine !== e) { bm?.recycle(); return@RenderJob }
+			jobs.remove(key)
 			if (bm == null) return@RenderJob
-			if (engine !== e) { bm.recycle(); return@RenderJob }
 			var re = e.noteSize(j)
 			if (kind == "t") {
+				if (crop && (cropSelection?.contains(i) != false) && !e.crops.containsKey(i)) { e.crops[i] = findMargins(bm); re = true }
 				thumbs.put(i, bm)
 				staleT.remove(i)
-				if (crop && !e.crops.containsKey(i)) { e.crops[i] = findMargins(bm); re = true }
 			} else {
 				if (bm.width != fullW(i, e)) { bm.recycle(); if (re) relayout(); return@RenderJob }
 				fulls.put(i, bm)
 				staleF.remove(i)
 				if (i == ghostPage && ghostArmed) clearGhost()
 				if (previewArmed && editPreview?.first == i) { removeCallbacks(previewTimeout); previewArmed = false; previewText = false; editPreview = null }
-				if (!firstShown) { firstShown = true; listener?.onFirstPageShown() }
-			}
+				}
+			val (first, last) = visibleRange()
+			if (!firstShown && i in first..last) { firstShown = true; listener?.onFirstPageShown(); schedule() }
 			if (re) relayout()
 			invalidate()
 		}
@@ -879,7 +990,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			canvas.save()
 			canvas.clipRect(dst)
 			val whole = wholeBase(i, e)
-			val bm = fulls.get(i) ?: thumbs.get(i)
+			val bm = fulls.get(i) ?: thumbs.get(i) ?: warmed.get(i)
 			if (bm != null && !bm.isRecycled) {
 				dst.set(sx(whole.left), sy(whole.top), sx(whole.right), sy(whole.bottom))
 				canvas.drawBitmap(bm, null, dst, bmPaint)
@@ -894,7 +1005,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				// A small dot at the end of highlights that have a note.
 				annots[i]?.let { ls ->
 					for (an in ls) if (an.isMarkup && an.contents.isNotBlank() && an.quads.isNotEmpty()) drawNoteDot(canvas, i, an)
-					if (calloutMode == 1) for (an in ls) if (an.isCallout && !an.hidden && selectedAnnot?.second?.id != an.id && editPreview?.first != i) drawMark(canvas, i, an)
+					for (an in ls) if (an.isCallout && !an.hidden && (calloutMode == 1 || (an.obj?.mode ?: 0) in 1..2) && editPreview?.first != i && (an.obj?.mode != 1 || !marginMarkers)) drawMark(canvas, i, an)
 				}
 			}
 			canvas.restore()
@@ -916,6 +1027,85 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		drawSelection(canvas, a, b)
 		drawToolFeedback(canvas)
 		drawMarks(canvas, a, b)
+		drawAnnotationMarkers(canvas, a, b)
+	}
+
+	private data class MarginMarker(val page: Int, val items: List<PdfEngine.Annot>, val x: Float, val y: Float)
+	private val marginPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+	private fun annotationMarkers(a: Int, b: Int): List<MarginMarker> {
+		if (!marginMarkers || readOnly || width == 0 || height == 0 || pr.size != n * 4 || n == 0) return emptyList()
+		val r = Ui.dpf(context, 11f)
+		val step = Ui.dpf(context, 24f)
+		val result = ArrayList<MarginMarker>()
+		for (p in a..b) {
+			val top = sy(pr[p * 4 + 1]) + r
+			val bottom = sy(pr[p * 4 + 3]) - r
+			val left = sx(pr[p * 4])
+			val x = sx(pr[p * 4 + 2]) - r
+			if (bottom < top || x < left + r || x < 0f || x > width || bottom < 0f || top > height) continue
+			val cells = (annots[p] ?: emptyList()).filter { !it.hidden && !it.isReply && it.type != com.artifex.mupdf.fitz.PDFAnnotation.TYPE_POPUP }.groupBy {
+				val y = psy(p, it.obj?.takeIf { o -> o.kind == Obj.CALLOUT && o.hasTip }?.tipY ?: it.rect.centerY())
+				((y.coerceIn(top, bottom) - top) / step).toInt()
+			}
+			for ((cell, list) in cells) {
+				val y = minOf(bottom, top + cell * step)
+				// Anchor to the page, not the visible viewport (no drifting while scrolling).
+				if (y >= -r && y <= height + r) result.add(MarginMarker(p, list, x, y))
+			}
+		}
+		return result
+	}
+
+	private fun drawAnnotationMarkers(canvas: Canvas, a: Int, b: Int) {
+		val r = Ui.dpf(context, 9f)
+		for (m in annotationMarkers(a, b)) {
+			marginPaint.color = 0xDFFFFFFF.toInt()
+			canvas.drawCircle(m.x, m.y, r + Ui.dpf(context, 1.5f), marginPaint)
+			marginPaint.color = m.items.first().color or 0xFF000000.toInt()
+			val an = m.items.first()
+			val res = when {
+				an.isCallout -> R.drawable.ic_callout
+				an.isPicture -> R.drawable.ic_image
+				an.type == com.artifex.mupdf.fitz.PDFAnnotation.TYPE_LINK -> R.drawable.ic_link
+				an.isNote -> R.drawable.ic_note
+				an.isAttachment -> R.drawable.ic_attach
+				an.isInk -> R.drawable.ic_pen
+				an.isShape -> R.drawable.ic_shapes
+				an.isMarkup && an.type == com.artifex.mupdf.fitz.PDFAnnotation.TYPE_UNDERLINE -> R.drawable.ic_marker_underline
+				an.isMarkup -> R.drawable.ic_highlighter
+				an.link != null -> R.drawable.ic_link
+				else -> R.drawable.ic_textbox
+			}
+			context.getDrawable(res)?.mutate()?.apply {
+				setTint(marginPaint.color)
+				setBounds((m.x-r).toInt(), (m.y-r).toInt(), (m.x+r).toInt(), (m.y+r).toInt())
+				draw(canvas)
+			}
+			if (m.items.size > 1) {
+				marginPaint.color = Color.BLACK; marginPaint.textSize = Ui.dpf(context, 8f); marginPaint.textAlign = Paint.Align.CENTER
+				canvas.drawText(m.items.size.toString(), m.x + r, m.y + r, marginPaint)
+			}
+		}
+	}
+
+	private fun tapAnnotationMarker(x: Float, y: Float): Boolean {
+		if (tool != Tool.NONE) return false
+		val (a, b) = visibleRange()
+		val m = annotationMarkers(a, b).minByOrNull { Math.hypot((it.x - x).toDouble(), (it.y - y).toDouble()) } ?: return false
+		if (Math.hypot((m.x - x).toDouble(), (m.y - y).toDouble()) > Ui.dpf(context, 12f)) return false
+		fun jump(an: PdfEngine.Annot) {
+			val area = pageArea(m.page)
+			if (area != null) goToPage(m.page, ((an.rect.centerY() - area.top) / maxOf(1f, area.height()) - 0.2f).coerceIn(0f, 0.95f))
+			selectAnnotById(m.page, an.id)
+		}
+		if (m.items.size == 1) jump(m.items.first())
+		else {
+			val menu = android.widget.PopupMenu(context, this)
+			for ((i, an) in m.items.withIndex()) menu.menu.add(0, i, i, an.text.trim().take(60).ifEmpty { "Annotation " + (i + 1) })
+			menu.setOnMenuItemClickListener { item -> jump(m.items[item.itemId]); true }
+			menu.show()
+		}
+		return true
 	}
 
 	private val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
@@ -938,6 +1128,26 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		}
 	}
 
+	/** Is (x, y) within [d] of the callout's pointer (sampled along a curve)? */
+	private fun nearLeader(o: Obj, x: Float, y: Float, d: Float): Boolean {
+		val c = Art.control(o)
+		val (sx, sy) = Art.edgePoint(o.box, c?.first ?: o.tipX, c?.second ?: o.tipY)
+		var px = sx; var py = sy
+		for (k in 1..12) {
+			val t = k / 12f
+			val qx: Float; val qy: Float
+			if (c != null) { val u = 1 - t; qx = u * u * sx + 2 * u * t * c.first + t * t * o.tipX; qy = u * u * sy + 2 * u * t * c.second + t * t * o.tipY }
+			else { qx = sx + (o.tipX - sx) * t; qy = sy + (o.tipY - sy) * t }
+			// Distance from (x, y) to the segment (px, py)-(qx, qy).
+			val vx = qx - px; val vy = qy - py
+			val l2 = vx * vx + vy * vy
+			val tt = if (l2 > 0f) (((x - px) * vx + (y - py) * vy) / l2).coerceIn(0f, 1f) else 0f
+			val dx = px + vx * tt - x; val dy = py + vy * tt - y
+			if (dx * dx + dy * dy <= d * d) return true
+			px = qx; py = qy
+		}
+		return false
+	}
 
 	private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 	private val markText = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = Ui.dpf(ctx, 11f); typeface = Ui.SANS_MEDIUM }
@@ -945,12 +1155,12 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	/** A compact callout: a small coloured mark with its first words, at the box's corner. */
 	private fun drawMark(canvas: Canvas, p: Int, an: PdfEngine.Annot) {
 		val o = an.obj ?: return
-		val words = o.text.trim().split(Regex("\\s+")).take(3).joinToString(" ").take(22).ifEmpty { "…" }
+		val words = if (o.mode == 2) "Note" else o.text.trim().split(Regex("\\s+")).take(3).joinToString(" ").take(22).ifEmpty { "…" }
 		val pad = Ui.dpf(context, 7f)
 		val h = Ui.dpf(context, 20f)
 		val w = markText.measureText(words) + pad * 2 + Ui.dpf(context, 8f)
 		markWidths[an.id] = w
-		val x = psx(p, o.box.left); val y = psy(p, o.box.top)
+		val x = psx(p, if (o.mode in 1..2 && o.hasTip) o.tipX else o.box.left); val y = psy(p,if (o.mode in 1..2 && o.hasTip) o.tipY else o.box.top)
 		// A small flag: a coloured tab with a speech mark, a border in the colour, the first words in italics.
 		val r = RectF(x, y, x + w + Ui.dpf(context, 6f), y + h)
 		val rad = Ui.dpf(context, 5f)
@@ -1005,7 +1215,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			val p = sa.first
 			val o = editObj ?: sa.second.obj
 			// Live: the object itself follows the finger (dragged picture), or is drawn anew while changed.
-			if (dragging == 6 || dragging in 7..9 || dragging == 11 || dragging == 13) {
+			if (dragging == 6 || dragging in 7..9 || dragging == 11 || dragging == 13 || dragging == 15) {
 				val orig = annotScreenRect(p, sa.second, true)
 				canvas.drawRect(orig, coverPaint)
 			}
@@ -1018,7 +1228,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			} else if (dragging == 11) {
 				val shot = dragShot
 				if (shot != null) canvas.drawBitmap(shot, null, RectF(psx(p, resizeTo.left), psy(p, resizeTo.top), psx(p, resizeTo.right), psy(p, resizeTo.bottom)), null)
-			} else if (o != null && (dragging in 7..8 || dragging == 13 || (o.kind == Obj.CALLOUT && calloutMode != 0))) {
+			} else if (o != null && (dragging in 7..8 || dragging == 13 || dragging == 15 || (o.kind == Obj.CALLOUT && calloutMode != 0))) {
 				canvas.save()
 				val k = scaleOf(p)
 				canvas.translate((pr[p * 4] - cr[p * 4] * ps[p] - offX) * zoom, (pr[p * 4 + 1] - cr[p * 4 + 1] * ps[p] - offY) * zoom)
@@ -1044,9 +1254,10 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				canvas.drawCircle(r.right, r.bottom, Ui.dpf(context, 8f), ringPaint)
 				canvas.drawCircle(r.right, r.bottom, Ui.dpf(context, 6f), handlePaint)
 			}
-			if (o != null && dragging != 6) {
+			if (o != null && !o.locked && dragging != 6) {
 				val box = RectF(psx(p, o.box.left), psy(p, o.box.top), psx(p, o.box.right), psy(p, o.box.bottom))
 				if (o.isText) canvas.drawCircle(box.right, box.centerY(), Ui.dpf(context, 6f), handlePaint)
+				if (o.mode == 3) for ((x,y) in o.anchors) { canvas.drawCircle(psx(p,x),psy(p,y),Ui.dpf(context,7f),ringPaint); canvas.drawCircle(psx(p,x),psy(p,y),Ui.dpf(context,5f),handlePaint) }
 				if (o.kind == Obj.PICTURE || o.kind == Obj.STAMP) { canvas.drawCircle(box.right, box.bottom, Ui.dpf(context, 8f), ringPaint); canvas.drawCircle(box.right, box.bottom, Ui.dpf(context, 6f), handlePaint) }
 				if (o.kind == Obj.CALLOUT && o.hasTip) {
 					val tx = psx(p, o.tipX); val ty = psy(p, o.tipY)
@@ -1157,10 +1368,6 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	private fun annotScreenRect(p: Int, an: PdfEngine.Annot, whole: Boolean = false): RectF {
 		val o = an.obj
 		if (o != null && !whole) return RectF(psx(p, o.box.left), psy(p, o.box.top), psx(p, o.box.right), psy(p, o.box.bottom))
-		if (whole && o?.kind == Obj.CALLOUT) {
-			val b = Art.bounds(o)
-			return RectF(psx(p, b.left), psy(p, b.top), psx(p, b.right), psy(p, b.bottom))
-		}
 		if (an.quads.isNotEmpty()) {
 			val r = RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
 			for (q in an.quads) for (k in 0 until 4) r.union(psx(p, q[k * 2]), psy(p, q[k * 2 + 1]))
@@ -1259,12 +1466,6 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		return texts[sel.page]?.lineQuads(minOf(sel.a, sel.b), maxOf(sel.a, sel.b)) ?: emptyList()
 	}
 
-	/** Page point where a callout for the selection should point: the end of its first line. */
-	fun selectionTip(): Pair<Float, Float>? {
-		val q = selectionQuads().firstOrNull() ?: return null
-		return Pair(maxOf(q[2], q[6]), (q[3] + q[7]) / 2f)
-	}
-
 	fun annotText(): String {
 		val sa = selectedAnnot ?: return ""
 		if (!sa.second.isMarkup) return sa.second.text
@@ -1359,8 +1560,24 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	private fun showMagnifier(x: Float, y: Float) {
 		if (Build.VERSION.SDK_INT < 28) return
 		try {
-			val m = magnifier ?: Magnifier(this).also { magnifier = it }
-			m.show(x, y - Ui.dpf(context, 30f))
+			val m = magnifier ?: (if (Build.VERSION.SDK_INT >= 29) Magnifier.Builder(this)
+				.setSize(minOf(width, Ui.dp(context, 260f)).coerceAtLeast(1), Ui.dp(context, 112f))
+				.setInitialZoom(2.1f).build() else Magnifier(this)).also { magnifier = it }
+			val sel = selection
+			val tp = sel?.let { texts[it.page] }
+			val i = sel?.b ?: -1
+			var sourceX = x
+			var sourceY = y
+			if (sel != null && tp != null && i in 0 until tp.size) {
+				val o = i * 8
+				sourceX = psx(sel.page, tp.cx(i))
+				val top = minOf(tp.quads[o + 1], tp.quads[o + 3])
+				val bottom = maxOf(tp.quads[o + 5], tp.quads[o + 7])
+				sourceY = psy(sel.page, top + (bottom - top) * 0.35f)
+			}
+			sourceX = sourceX.coerceIn(0f, maxOf(0f, width - 1f)); sourceY = sourceY.coerceIn(0f, maxOf(0f, height - 1f))
+			if (Build.VERSION.SDK_INT >= 29) m.show(sourceX, sourceY, x, maxOf(Ui.dpf(context, 48f), y - Ui.dpf(context, 72f)))
+			else m.show(sourceX, sourceY)
 		} catch (_: Throwable) { }
 	}
 
@@ -1373,19 +1590,19 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			val o = an.obj
 			if (o != null) {
 				val selected = selectedAnnot?.second?.id == an.id
-				if (an.isCallout && calloutMode == 0) {
-					// Art owns the canonical body/leader geometry; this keeps tap and
-					// long-press hit-testing identical to what is actually drawn.
-					if (Art.hitTest(o, x, y, slop)) return an
-				} else {
-					val b = RectF(o.box)
-					if (an.isCallout && calloutMode == 1 && !selected) {
-						val w = (markWidths[an.id] ?: Ui.dpf(context, 80f)) / scaleOf(p)
-						b.right = b.left + w; b.bottom = b.top + Ui.dpf(context, 20f) / scaleOf(p)
-					}
-					b.inset(-slop, -slop)
-					if (b.contains(x, y)) return an
+				val b = RectF(o.box)
+				if (an.isCallout && o.mode in 1..2) {
+					val x0 = if (o.hasTip) o.tipX else o.box.left; val y0 = if (o.hasTip) o.tipY else o.box.top
+					val w = ((markWidths[an.id] ?: Ui.dpf(context,80f)) + Ui.dpf(context,6f)) / scaleOf(p)
+					val marker = RectF(x0-slop,y0-slop,x0+w+slop,y0+Ui.dpf(context,20f)/scaleOf(p)+slop)
+					if (marker.contains(x,y)) return an
+					continue
 				}
+				if (an.isCallout && calloutMode == 1 && !selected) { val w = (markWidths[an.id] ?: Ui.dpf(context, 80f)) / scaleOf(p); b.right = b.left + w; b.bottom = b.top + Ui.dpf(context, 20f) / scaleOf(p) }
+				b.inset(-slop, -slop)
+				if (b.contains(x, y)) return an
+				// The pointer line (and the tip) select the callout too.
+				if (an.isCallout && o.hasTip && calloutMode == 0 && nearLeader(o, x, y, slop)) return an
 			} else if (an.isNote || an.isAttachment) {
 				val b = RectF(an.rect); b.inset(-slop, -slop)
 				if (b.contains(x, y)) return an
@@ -1450,9 +1667,20 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		}
 
 		override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-			if (scaling) return true
-			offX += dx / zoom
-			offY += dy / zoom
+			// A single finger belongs to the active annotation. Once a second finger arrives,
+			// the same sequence becomes navigation (pan/zoom) and is allowed through.
+			if (scaling || (annotationGesture && !multiTouch)) return true
+			var sx = dx; var sy = dy
+			// With a tool active, a one-finger scroll keeps to its main direction so the page does not drift sideways.
+			if (tool != Tool.NONE && !multiTouch && e1 != null) {
+				if (axisLock == 0) {
+					val tx = Math.abs(e2.x - e1.x); val ty = Math.abs(e2.y - e1.y)
+					if (maxOf(tx, ty) > Ui.dpf(context, 8f)) axisLock = if (tx > ty * 1.5f) 1 else 2
+				}
+				if (axisLock == 1) sy = 0f else if (axisLock == 2) sx = 0f
+			}
+			offX += sx / zoom
+			offY += sy / zoom
 			clamp()
 			moved()
 			listener?.onUserScroll()
@@ -1460,7 +1688,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		}
 
 		override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-			if (scaling) return true
+			if (scaling || (annotationGesture && !multiTouch)) return true
 			if (paged && zoom < 1.02f) {
 				flung = true
 				val k = Math.floor((offX / width).toDouble()).toInt()
@@ -1475,6 +1703,8 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		}
 
 		override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+			if (suppressGestureTap) return true
+			if (tapAnnotationMarker(e.x, e.y)) return true
 			val pt = toPage(e.x, e.y)
 			if (marks.isNotEmpty() && onMarkTap != null) {
 				val (a, b) = visibleRange()
@@ -1501,10 +1731,10 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				if (an != null && sel != null && pt != null && sel.first == pt.first && sel.second.id == an.id && an.obj?.isText == true && an.obj.box.contains(pt.second, pt.third)) {
 					listener?.onEditSelected(); return true
 				}
-				if (an != null && pt != null) selectAnnot(pt.first, an) else clearSelection()
+				if (an != null && pt != null) selectAnnot(pt.first, an) else { clearSelection(); if (pt != null && !readOnly && tool == Tool.NONE && annots.containsKey(pt.first) && onPageArea(e.x, e.y)) onBlankTap?.invoke(pt.first, pt.second, pt.third) }
 				return true
 			}
-			if (pt != null) {
+			if (pt != null && !readOnly) {
 				val w = widgetAt(pt.first, pt.second, pt.third)
 				if (w != null) { listener?.onWidget(pt.first, w); return true }
 				val an = annotAt(pt.first, pt.second, pt.third)
@@ -1512,7 +1742,8 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				if (an != null) { selectAnnot(pt.first, an); return true }
 			}
 			val l = linkAt(e.x, e.y)
-			if (l != null) { listener?.onLink(l); return true }
+			if (l != null && !readOnly) { listener?.onLink(l); return true }
+			if (!readOnly && tool == Tool.NONE && pt != null && annots.containsKey(pt.first) && onPageArea(e.x, e.y) && onBlankTap?.invoke(pt.first, pt.second, pt.third) == true) return true
 			// Paged layouts: tap the left or right edge to turn the page.
 			if (paged && zoom < 1.02f && tool == Tool.NONE) {
 				if (e.x < width * 0.22f) { pageBy(-1); return true }
@@ -1529,7 +1760,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		}
 
 		override fun onLongPress(e: MotionEvent) {
-			if (scaling || multiTouch || tool == Tool.PEN || tool == Tool.HPEN || tool == Tool.SHAPE || tool == Tool.ERASER || tool == Tool.PLACE) return
+			if (annotationGesture || readOnly || scaling || multiTouch || tool == Tool.PEN || tool == Tool.HPEN || tool == Tool.SHAPE || tool == Tool.ERASER || tool == Tool.PLACE) return
 			val pt = toPage(e.x, e.y) ?: return
 			val (p, x, y) = pt
 			val an = annotAt(p, x, y)
@@ -1554,11 +1785,16 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	private val scales = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
 		override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
 			scaling = true
+			lastFocusX = d.focusX; lastFocusY = d.focusY
 			zoomAnim?.cancel()
 			return true
 		}
 
 		override fun onScale(d: ScaleGestureDetector): Boolean {
+			// Pan with the fingers too, so a two-finger drag that spreads slightly still scrolls.
+			offX -= (d.focusX - lastFocusX) / zoom
+			offY -= (d.focusY - lastFocusY) / zoom
+			lastFocusX = d.focusX; lastFocusY = d.focusY
 			zoomAround(zoom * d.scaleFactor, d.focusX, d.focusY)
 			return true
 		}
@@ -1617,7 +1853,12 @@ class PageScrollView(ctx: Context) : View(ctx) {
 		if (sa != null) {
 			val p = sa.first
 			val o = sa.second.obj
-			if (o != null) {
+			if (o != null && !o.locked) {
+				if (o.mode == 3) for ((idx,pt) in o.anchors.withIndex()) {
+					if (Math.hypot((ev.x-psx(p,pt.first)).toDouble(),(ev.y-psy(p,pt.second)).toDouble()) < grab) {
+						extraAnchorIndex=idx; dragging=15; editObj=o.copy(); return true
+					}
+				}
 				if (o.kind == Obj.CALLOUT && o.hasTip && Math.hypot((ev.x - psx(p, o.tipX)).toDouble(), (ev.y - psy(p, o.tipY)).toDouble()) < grab) {
 					dragging = 7; editObj = o.copy(); return true
 				}
@@ -1646,10 +1887,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				}
 			}
 			if (sa.second.movable) {
-				val r = if (o?.kind == Obj.CALLOUT) {
-					val b = Art.bounds(o)
-					RectF(psx(p, b.left), psy(p, b.top), psx(p, b.right), psy(p, b.bottom))
-				} else annotScreenRect(p, sa.second)
+				val r = annotScreenRect(p, sa.second)
 				r.inset(-Ui.dpf(context, 6f), -Ui.dpf(context, 6f))
 				if (r.contains(ev.x, ev.y)) {
 					dragging = 6; moveDx = 0f; moveDy = 0f
@@ -1662,14 +1900,21 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			}
 		}
 		val pt = toPage(ev.x, ev.y) ?: return false
+		if (fingerNav) return false
 		when (tool) {
-			Tool.HIGHLIGHTER -> {
+			Tool.HIGHLIGHTER, Tool.SELECT -> {
 				val tp = texts[pt.first]
 				if (tp == null) { needText(pt.first); return false }
-				val i = charAt(tp, pt.second, pt.third, 12f)
+				val i = charAt(tp, pt.second, if (tool == Tool.SELECT) pt.third - 4f else pt.third, if (tool == Tool.SELECT) 22f else 12f)
 				if (i < 0) {
 					// Beside the text: a line down the margin highlights the lines next to it.
-					if (!marginHighlight || selectedAnnot != null) return false
+					if (tool == Tool.SELECT || !marginHighlight || selectedAnnot != null) return false
+					// Only in the page margin beside the text; elsewhere a blank area scrolls the page.
+					val ls = lines(tp)
+					if (ls.isEmpty()) return false
+					val tl = ls.minOf { it.left }; val tr = ls.maxOf { it.right }
+					val tt = ls.minOf { it.top }; val tb = ls.maxOf { it.bottom }
+					if ((pt.second in tl..tr) || pt.third < tt || pt.third > tb) return false
 					mPage = pt.first; mX = pt.second; mY0 = pt.third; mY1 = pt.third
 					dragging = 14
 					return true
@@ -1728,10 +1973,10 @@ class PageScrollView(ctx: Context) : View(ctx) {
 	private fun ownMove(ev: MotionEvent) {
 		when (dragging) {
 			1, 2 -> dragTo(ev.x, ev.y - handleR * 1.6f, true)
-			3 -> dragTo(ev.x, ev.y, false)
+			3 -> dragTo(ev.x, ev.y, true)
 			14 -> {
 				val pt = toPage(ev.x, ev.y) ?: return
-				if (pt.first == mPage) { mY1 = pt.third; invalidate() }
+				if (pt.first == mPage) { mY1 = pt.third; showMagnifier(ev.x,ev.y); invalidate() }
 			}
 			4 -> {
 				val pt = toPage(ev.x, ev.y) ?: return
@@ -1750,12 +1995,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				val sa = selectedAnnot ?: return
 				val o = editObj ?: return
 				val pt = toPage(ev.x, ev.y) ?: return
-				if (pt.first == sa.first) {
-					val dx = pt.second - o.tipX; val dy = pt.third - o.tipY
-					if (o.lineKind == 1 && !o.cx.isNaN() && !o.cy.isNaN()) { o.cx += dx; o.cy += dy }
-					if (o.lineKind == 2) { o.cx = Float.NaN; o.cy = Float.NaN }
-					o.tipX = pt.second; o.tipY = pt.third
-				}
+				if (pt.first == sa.first) { o.tipX = pt.second; o.tipY = pt.third }
 			}
 			8 -> {
 				val sa = selectedAnnot ?: return
@@ -1764,25 +2004,22 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				o.box.right = maxOf(o.box.left + 30f, px)
 				Art.fit(o)
 			}
+			15 -> {
+				val sa=selectedAnnot ?: return
+				val o=editObj ?: return
+				val pt=toPage(ev.x,ev.y) ?: return
+				if (pt.first==sa.first && extraAnchorIndex in o.anchors.indices) o.anchors=o.anchors.toMutableList().apply { this[extraAnchorIndex]=Pair(pt.second,pt.third) }
+			}
 			13 -> {
 				val sa = selectedAnnot ?: return
 				val o = editObj ?: return
 				val pt = toPage(ev.x, ev.y) ?: return
 				if (pt.first == sa.first) {
-					if (o.lineKind == 2) {
-						// Keep an elbow leader orthogonal while allowing its corner
-						// to switch between horizontal-first and vertical-first routing.
-						val (sx, sy) = Art.edgePoint(o.box, o.tipX, o.tipY)
-						if (Math.abs(pt.second - sx) >= Math.abs(pt.third - sy)) { o.cx = pt.second; o.cy = sy }
-						else { o.cx = sx; o.cy = pt.third }
-					} else {
-						// The finger is on the curve's middle: the control point sits twice as far from the straight line's middle.
-						val anchor = Art.control(o)
-						val (sx, sy) = Art.edgePoint(o.box, anchor?.first ?: o.tipX, anchor?.second ?: o.tipY)
-						o.lineKind = 1
-						o.cx = 2f * pt.second - (sx + o.tipX) / 2f
-						o.cy = 2f * pt.third - (sy + o.tipY) / 2f
-					}
+					// The finger is on the curve's middle: the control point sits twice as far from the straight line's middle.
+					val (sx, sy) = Art.edgePoint(o.box, pt.second, pt.third)
+					o.lineKind = 1
+					o.cx = 2f * pt.second - (sx + o.tipX) / 2f
+					o.cy = 2f * pt.third - (sy + o.tipY) / 2f
 				}
 			}
 			9 -> {
@@ -1795,8 +2032,13 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				o.box.bottom = o.box.top + w * asp
 			}
 			10, 12 -> {
-				val pt = toPage(ev.x, ev.y) ?: return
-				if (pt.first == strokePage) { shape1x = pt.second; shape1y = pt.third }
+				if (dragging == 12 && placeKind == "callout" && strokePage in 0 until n) {
+					shape1x = cr[strokePage*4] + (offX + ev.x/zoom - pr[strokePage*4])/ps[strokePage]
+					shape1y = cr[strokePage*4+1] + (offY + ev.y/zoom - pr[strokePage*4+1])/ps[strokePage]
+				} else {
+					val pt = toPage(ev.x, ev.y) ?: return
+					if (pt.first == strokePage) { shape1x = pt.second; shape1y = pt.third }
+				}
 			}
 			11 -> {
 				val sa = selectedAnnot ?: return
@@ -1838,6 +2080,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 			3 -> {
 				val s = selection
 				val q = selectionQuads()
+				if (tool == Tool.SELECT) { invalidate(); listener?.onSelectionChanged(); return }
 				selection = null
 				// A tap (no drag) on a highlight selects it instead of marking one letter.
 				val tapped = s != null && s.a == s.b && Math.hypot((lastUpX - downX).toDouble(), (lastUpY - downY).toDouble()) < Ui.dpf(context, 8f)
@@ -1891,7 +2134,7 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				}
 				moveDx = 0f; moveDy = 0f
 			}
-			7, 8, 9, 13 -> {
+			7, 8, 9, 13, 15 -> {
 				val sa = selectedAnnot
 				val o = editObj
 				if (sa != null && o != null) {
@@ -1915,33 +2158,48 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				removeCallbacks(settle)
 				longPressDrag = false
 				multiTouch = false
+				annotationGesture = false
+				suppressGestureTap = false
+				axisLock = 0
+				val tt = ev.getToolType(0)
+				if (tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER) stylusSeen = true
+				fingerNav = stylusSeen && tt == MotionEvent.TOOL_TYPE_FINGER &&
+					(tool == Tool.HIGHLIGHTER || tool == Tool.PEN || tool == Tool.HPEN || tool == Tool.SHAPE || tool == Tool.ERASER)
 				downX = ev.x; downY = ev.y
 				if (startOwnDrag(ev)) {
+					annotationGesture = true
+					suppressGestureTap = true
 					parent?.requestDisallowInterceptTouchEvent(true)
 					listener?.onSelectionChanged()
 					invalidate()
-					return true
 				}
 			}
 			MotionEvent.ACTION_POINTER_DOWN -> {
 				multiTouch = true
-				// A second finger: stop drawing or highlighting and zoom/scroll instead.
-				if (dragging in 3..5 || dragging == 10 || dragging == 12 || dragging == 14) {
+				// A second finger cancels the current one-finger edit/annotation drag. The
+				// detectors have received the original DOWN, so they can take over for pan/pinch.
+				if (dragging != 0) {
 					if (dragging == 3) selection = null
-					erasePath.clear()
 					dragging = 0
-					stroke = ArrayList()
-					erasing.clear()
+					stroke.clear(); erasePath.clear(); erasing.clear()
+					dragShot?.recycle(); dragShot = null; editObj = null
+					extraAnchorIndex = -1
 					invalidate()
 				}
 			}
 			MotionEvent.ACTION_MOVE -> {
-				if (dragging != 0) { ownMove(ev); return true }
-				if (longPressDrag && selection != null && dragAnchor >= 0) { dragTo(ev.x, ev.y, true); return true }
+				if (dragging != 0) ownMove(ev)
+				else if (longPressDrag && selection != null && dragAnchor >= 0) dragTo(ev.x, ev.y, true)
 			}
 			MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
 				lastUpX = ev.x; lastUpY = ev.y
-				if (dragging != 0) { ownUp(); return true }
+				if (dragging != 0) {
+					if (ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+						dragging = 0; stroke.clear(); erasePath.clear(); erasing.clear(); selection = null
+						dragShot?.recycle(); dragShot = null; editObj = null; magnifier?.dismiss(); invalidate()
+						listener?.onSelectionChanged()
+					} else ownUp()
+				}
 				if (scroller.isFinished) { removeCallbacks(settle); postDelayed(settle, 140) }
 				if (longPressDrag) {
 					longPressDrag = false
@@ -1950,8 +2208,15 @@ class PageScrollView(ctx: Context) : View(ctx) {
 				}
 			}
 		}
+		// Always feed the full pointer sequence to both detectors. Previously annotation DOWN/MOVE
+		// events returned early, so a second finger arrived without a detector state to pan/zoom from.
 		scales.onTouchEvent(ev)
 		gestures.onTouchEvent(ev)
+		if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+			annotationGesture = false
+			multiTouch = false
+			parent?.requestDisallowInterceptTouchEvent(false)
+		}
 		// Paged layouts: settle on a whole screen after a slow drag.
 		if ((ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) && paged && zoom < 1.02f && !flung && !scaling) {
 			goToSlot(Math.round(offX / width))
@@ -1970,6 +2235,14 @@ class PageScrollView(ctx: Context) : View(ctx) {
 
 	/** A point on the reader screen → page index and page point. */
 	fun pointAtScreen(x: Float, y: Float): Triple<Int, Float, Float>? = toPage(x - screenDx, y - screenDy)
+
+	fun captureRegion(r: RectF): Pair<Int, RectF>? {
+		val pt = toPage(r.centerX(), r.centerY()) ?: return null
+		val result = toPts(pt.first, r)
+		val area = pageArea(pt.first) ?: return null
+		if (!result.intersect(area)) return null
+		return Pair(pt.first, result)
+	}
 
 	/** Screen pixels per page point on page [p]. */
 	fun screenScale(p: Int): Float = if (p in 0 until n && ps.size > p) scaleOf(p) else 1f
@@ -2039,14 +2312,14 @@ class PageScrollView(ctx: Context) : View(ctx) {
 
 	/* ---------- a small picture cache that recycles what it drops ---------- */
 
-	private class BitmapLru(private val max: Int) {
+	private class BitmapLru(private val max: Int, private val maxBytes: Long = Long.MAX_VALUE) {
 		private val map = LinkedHashMap<Int, Bitmap>(16, 0.75f, true)
 		fun get(i: Int): Bitmap? = map[i]
 		fun take(i: Int): Bitmap? = map.remove(i)
 		fun put(i: Int, b: Bitmap) {
 			map.remove(i)?.let { if (it !== b) it.recycle() }
 			map[i] = b
-			while (map.size > max) {
+			while (map.size > max || map.values.sumOf { it.byteCount.toLong() } > maxBytes) {
 				val it = map.entries.iterator()
 				val old = it.next()
 				it.remove()

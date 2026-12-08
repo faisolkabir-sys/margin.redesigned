@@ -8,10 +8,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PathMeasure
-import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Region
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.Layout
@@ -221,7 +218,7 @@ class Obj(
 	var src: Int = 0,
 	/** Pointer line: 0 straight, 1 curved, 2 elbow (two straight parts at a right angle). */
 	var lineKind: Int = 0,
-	/** Curve control point or manually adjusted elbow corner (NaN: automatic geometry). */
+	/** The curve's control point (NaN: a gentle curve chosen by Margin). */
 	var cx: Float = Float.NaN,
 	var cy: Float = Float.NaN,
 	var dashed: Boolean = false,
@@ -231,25 +228,31 @@ class Obj(
 	/** A label on the box ("Exam", "Tip"…) and its colour. */
 	var tag: String = "",
 	var tagColor: Int = 0,
+	var mode: Int = 0, // Classic, Margin, Popup, Multi-anchor
+	var anchors: List<Pair<Float, Float>> = emptyList(),
+	var locked: Boolean = false,
+	var backgroundColor: Int = Color.WHITE,
+	var opacity: Int = 100,
+	var border: Boolean = true,
 ) {
 	val hasTip: Boolean get() = !tipX.isNaN()
 	val isText: Boolean get() = kind == CALLOUT || kind == TEXTBOX || kind == TYPEWRITER
 
 	fun copy() = Obj(kind, RectF(box), tipX, tipY, color, style.copy(), solid, design, group, label, text, pics, tipStyle, src,
-		lineKind, cx, cy, dashed, lineW, head, tag, tagColor)
+		lineKind, cx, cy, dashed, lineW, head, tag, tagColor, mode, anchors.toList(), locked, backgroundColor, opacity, border)
 
 	/** Bubbles draw a tail to the point instead of a line. */
 	val bubbly: Boolean get() = kind == CALLOUT && design in 4..8
 
 	fun json(): String = JSONObject()
-		.put("v", 3).put("k", kind)
+		.put("v", 4).put("k", kind)
 		.put("bx", box.left.toDouble()).put("by", box.top.toDouble()).put("bw", box.width().toDouble()).put("bh", box.height().toDouble())
 		.put("t", if (hasTip) 1 else 0).put("tx", if (hasTip) tipX.toDouble() else 0.0).put("ty", if (hasTip) tipY.toDouble() else 0.0)
 		.put("c", color).put("st", style.json()).put("so", if (solid) 1 else 0).put("d", design).put("g", group)
 		.put("ts", tipStyle).put("src", src)
 		.put("lk", lineKind).put("cx", if (cx.isNaN()) -99999.0 else cx.toDouble()).put("cy", if (cy.isNaN()) -99999.0 else cy.toDouble())
 		.put("da", if (dashed) 1 else 0).put("lw", lineW).put("hd", head).put("tg", tag).put("tc", tagColor)
-		.put("l", label)
+		.put("l", label).put("mode", mode).put("anchors", org.json.JSONArray().apply { anchors.forEach { (x,y) -> put(org.json.JSONArray().put(x.toDouble()).put(y.toDouble())) } }).put("locked", locked).put("bg", backgroundColor).put("opacity", opacity).put("border", border)
 		.toString().let { Art.ascii(it) }
 
 	companion object {
@@ -261,9 +264,9 @@ class Obj(
 		const val STAMP = 4
 
 		/** Designs: 0 Box, 1 Rounded (older), 2 Tag (older), 3 Minimal, 4 Bubble (older), 5 Speech, 6 Thought, 7 Shout, 8 Whisper, 9 Caption, 10 Paper. */
-		val DESIGNS = arrayOf("Box", "Rounded", "Tag", "Minimal", "Bubble", "Speech", "Thought", "Shout", "Whisper", "Caption", "Paper")
+		val DESIGNS = arrayOf("Box", "Rounded", "Tag", "Minimal", "Bubble", "Speech", "Thought", "Shout", "Whisper", "Caption", "Paper", "Clean card")
 		/** The designs offered for new callouts, in order. */
-		val CHOICES = intArrayOf(3, 0, 5, 6, 7, 8, 9, 10)
+		val CHOICES = intArrayOf(3, 0, 5, 6, 7, 8, 9, 10, 11)
 
 		fun parse(js: String?, text: String): Obj? = try {
 			if (js.isNullOrEmpty()) null else {
@@ -279,7 +282,14 @@ class Obj(
 					o.optInt("lk"), o.optDouble("cx", -99999.0).let { if (it < -99998) Float.NaN else it.toFloat() },
 					o.optDouble("cy", -99999.0).let { if (it < -99998) Float.NaN else it.toFloat() },
 					o.optInt("da") == 1, o.optInt("lw", 1), o.optInt("hd", 1),
-					o.optString("tg").replace(Regex("\\\\u([0-9a-fA-F]{4})")) { m -> m.groupValues[1].toInt(16).toChar().toString() }, o.optInt("tc"))
+					o.optString("tg").replace(Regex("\\\\u([0-9a-fA-F]{4})")) { m -> m.groupValues[1].toInt(16).toChar().toString() }, o.optInt("tc")).apply {
+					mode = o.optInt("mode").coerceIn(0, 3)
+					anchors = o.optJSONArray("anchors")?.let { arr -> (0 until arr.length()).mapNotNull { i -> arr.optJSONArray(i)?.let { a -> val x = a.optDouble(0).toFloat(); val y = a.optDouble(1).toFloat(); if (x.isFinite() && y.isFinite()) Pair(x,y) else null } } } ?: emptyList()
+					locked = o.optBoolean("locked")
+					backgroundColor = o.optInt("bg", Color.WHITE)
+					opacity = o.optInt("opacity", 100).coerceIn(0,100)
+					border = o.optBoolean("border", true)
+				}
 			}
 		} catch (_: Throwable) { null }
 
@@ -343,7 +353,8 @@ object Art {
 		o.kind == Obj.CALLOUT && o.design == 3 -> PAD + 2f
 		o.kind == Obj.CALLOUT && (o.design == 5 || o.design == 8 || o.design == 4) -> PAD + 2f
 		o.kind == Obj.CALLOUT && o.tag.isNotEmpty() -> PAD + 1.5f
-		o.kind == Obj.TEXTBOX && o.design == EXCERPT -> PAD + 2.5f
+		o.kind == Obj.CALLOUT && o.design == 11 -> PAD + 2.5f
+		o.kind == Obj.TEXTBOX && o.design == EXCERPT -> PAD + 3.5f
 		else -> PAD
 	}
 
@@ -389,27 +400,27 @@ object Art {
 		}
 	}
 
-	/** Everything the object draws, including leaders, arrowheads, tags and badges. */
+	/** Everything the object draws, including the pointer and arrowhead. */
 	fun bounds(o: Obj): RectF {
 		val r = RectF(o.box)
 		if (o.kind == Obj.CALLOUT) {
-			calloutBodyPath(o)?.let { it.computeBounds(r, true) }
-			leaderPath(o)?.let { path ->
-				val lr = RectF(); path.computeBounds(lr, true); r.union(lr)
-				if (o.tipStyle != 3) {
-					val head = HEAD_LEN[o.head.coerceIn(0, 2)] * (0.85f + 0.15f * o.lineW) + LINE_W[o.lineW.coerceIn(0, 2)] * 2f
-					r.union(RectF(o.tipX - head, o.tipY - head, o.tipX + head, o.tipY + head))
+			// Clouds, bursts and shadows reach outside the box.
+			val out = when (o.design) { 6 -> o.box.height().coerceAtMost(o.box.width()) * 0.4f + 2f; 7 -> 11f; 10 -> 4f; else -> 0f }
+			r.inset(-out, -out)
+			for ((x,y) in o.anchors) r.union(x,y)
+			if (o.tag.isNotEmpty()) r.top = minOf(r.top, o.box.top - 8f)
+			if (o.hasTip) {
+				r.union(o.tipX, o.tipY)
+				// The curve itself, not its control point (which can lie far away, even off the page).
+				control(o)?.let { (cx, cy) ->
+					val (sx, sy) = edgePoint(o.box, cx, cy)
+					for (i in 1..15) {
+						val t = i / 16f; val u = 1f - t
+						r.union(u * u * sx + 2 * u * t * cx + t * t * o.tipX, u * u * sy + 2 * u * t * cy + t * t * o.tipY)
+					}
 				}
 			}
-			if (o.tag.isNotEmpty()) {
-				val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 7f; typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) }
-				val w = tp.measureText(o.tag) + 7f
-				r.union(RectF(o.box.left + 5f, o.box.top - 6f, o.box.left + 5f + w, o.box.top + 4f))
-			}
-		} else if (o.kind == Obj.TEXTBOX || o.kind == Obj.PICTURE) {
-			chipRect(o)?.let { r.union(it) }
 		}
-		if (o.pics > 0) r.union(RectF(o.box.right - 9f, o.box.top - 5f, o.box.right + 3f, o.box.top + 4f))
 		r.inset(-6f, -6f)
 		return r
 	}
@@ -428,17 +439,7 @@ object Art {
 			if (ey == y) return Pair(if (x < b.left) b.left else b.right, ey)
 			return Pair(ex, ey)
 		}
-		// A tip/control point can be dragged back inside the bubble. Keep the
-		// leader attached to the nearest edge rather than starting invisibly
-		// in the middle of the text area.
-		val dl = x - b.left; val dr = b.right - x
-		val dt = y - b.top; val db = b.bottom - y
-		return when (minOf(minOf(dl, dr), minOf(dt, db))) {
-			dl -> Pair(b.left, y)
-			dr -> Pair(b.right, y)
-			dt -> Pair(x, b.top)
-			else -> Pair(x, b.bottom)
-		}
+		return Pair(ex, ey)
 	}
 
 	private fun arrowhead(c: Canvas, fromX: Float, fromY: Float, x: Float, y: Float, paint: Paint, len: Float, open: Boolean, lw: Float) {
@@ -464,29 +465,24 @@ object Art {
 	/** The curve's control point: the user's, or a gentle bend Margin chooses. NaN for other lines. */
 	fun control(o: Obj): Pair<Float, Float>? {
 		if (o.lineKind != 1 || !o.hasTip) return null
-		if (!o.cx.isNaN() && !o.cy.isNaN()) return Pair(o.cx, o.cy)
+		if (!o.cx.isNaN()) return Pair(o.cx, o.cy)
 		val (sx, sy) = edgePoint(o.box, o.tipX, o.tipY)
 		val mx = (sx + o.tipX) / 2f; val my = (sy + o.tipY) / 2f
 		val dx = o.tipX - sx; val dy = o.tipY - sy
 		return Pair(mx - dy * 0.3f, my + dx * 0.3f)
 	}
 
-	/** The elbow corner, or the handle that bends a straight/curved leader. */
+	/** Where the handle that bends the line is drawn (page points). */
 	fun bendHandle(o: Obj): Pair<Float, Float>? {
-		if (!o.hasTip || o.kind != Obj.CALLOUT) return null
-		val (sx, sy) = edgePoint(o.box, o.tipX, o.tipY)
-		if (o.lineKind == 2) {
-			if (!o.cx.isNaN() && !o.cy.isNaN()) return if (Math.abs(o.cx - sx) >= Math.abs(o.cy - sy)) Pair(o.cx, sy) else Pair(sx, o.cy)
-			val side = sx == o.box.left || sx == o.box.right
-			return if (side) Pair(o.tipX, sy) else Pair(sx, o.tipY)
-		}
+		if (!o.hasTip || o.kind != Obj.CALLOUT || o.lineKind == 2) return null
 		val c = control(o)
+		val (sx, sy) = edgePoint(o.box, c?.first ?: o.tipX, c?.second ?: o.tipY)
 		return if (c == null) Pair((sx + o.tipX) / 2f, (sy + o.tipY) / 2f)
 		else Pair(0.25f * sx + 0.5f * c.first + 0.25f * o.tipX, 0.25f * sy + 0.5f * c.second + 0.25f * o.tipY)
 	}
 
-	/** Shared leader geometry: drawing and hit-testing use this exact same path. */
-	private fun leaderGeometry(o: Obj): Pair<Path, Pair<Float, Float>> {
+	/** The pointer line as a path, and the point the last part comes from (for the arrowhead's direction). */
+	private fun leaderPath(o: Obj): Pair<Path, Pair<Float, Float>> {
 		val p = Path()
 		val c = control(o)
 		when {
@@ -498,13 +494,12 @@ object Art {
 			o.lineKind == 2 -> {
 				val (sx, sy) = edgePoint(o.box, o.tipX, o.tipY)
 				val side = sx == o.box.left || sx == o.box.right
-				val elbow = if (!o.cx.isNaN() && !o.cy.isNaN()) {
-					if (Math.abs(o.cx - sx) >= Math.abs(o.cy - sy)) Pair(o.cx, sy) else Pair(sx, o.cy)
-				} else if (side) Pair(o.tipX, sy) else Pair(sx, o.tipY)
+				val kx = if (side) o.tipX else sx
+				val ky = if (side) sy else o.tipY
 				p.moveTo(sx, sy)
-				if (Math.abs(elbow.first - sx) + Math.abs(elbow.second - sy) > 1f) p.lineTo(elbow.first, elbow.second)
-				if (Math.abs(o.tipX - elbow.first) + Math.abs(o.tipY - elbow.second) > 1f) p.lineTo(o.tipX, o.tipY)
-				return Pair(p, elbow)
+				if (Math.abs(kx - o.tipX) + Math.abs(ky - o.tipY) > 1f && Math.abs(kx - sx) + Math.abs(ky - sy) > 1f) { p.lineTo(kx, ky); p.lineTo(o.tipX, o.tipY); return Pair(p, Pair(kx, ky)) }
+				p.lineTo(o.tipX, o.tipY)
+				return Pair(p, Pair(sx, sy))
 			}
 			else -> {
 				val (sx, sy) = edgePoint(o.box, o.tipX, o.tipY)
@@ -512,102 +507,6 @@ object Art {
 				return Pair(p, Pair(sx, sy))
 			}
 		}
-	}
-
-	/** The path of the visible leader (null for callout designs with a drawn speech tail). */
-	fun leaderPath(o: Obj): Path? = if (o.kind != Obj.CALLOUT || !o.hasTip || o.bubbly) null else leaderGeometry(o).first
-
-	private fun pathDistance(path: Path, x: Float, y: Float): Float {
-		var best = Float.MAX_VALUE
-		val pm = PathMeasure(path, false)
-		val pos = FloatArray(2)
-		do {
-			val len = pm.length
-			if (len <= 0f) continue
-			val steps = maxOf(1, Math.ceil((len / 2f).toDouble()).toInt())
-			var px = 0f; var py = 0f; var have = false
-			for (i in 0..steps) {
-				if (!pm.getPosTan(len * i / steps, pos, null)) continue
-				val qx = pos[0]; val qy = pos[1]
-				if (have) {
-					val vx = qx - px; val vy = qy - py; val l2 = vx * vx + vy * vy
-					val t = if (l2 > 0f) (((x - px) * vx + (y - py) * vy) / l2).coerceIn(0f, 1f) else 0f
-					val dx = px + vx * t - x; val dy = py + vy * t - y
-					best = minOf(best, dx * dx + dy * dy)
-				}
-				px = qx; py = qy; have = true
-			}
-		} while (pm.nextContour())
-		return Math.sqrt(best.toDouble()).toFloat()
-	}
-
-	private fun pathContains(path: Path, x: Float, y: Float): Boolean {
-		val b = RectF(); path.computeBounds(b, true)
-		if (b.isEmpty) return false
-		val clip = Rect(kotlin.math.floor(b.left).toInt() - 1, kotlin.math.floor(b.top).toInt() - 1,
-			kotlin.math.ceil(b.right).toInt() + 1, kotlin.math.ceil(b.bottom).toInt() + 1)
-		val region = Region(clip)
-		val shape = Region()
-		shape.setPath(path, region)
-		return shape.contains(x.toInt(), y.toInt())
-	}
-
-	/** Body silhouette shared with hit-testing; visual styles remain unchanged. */
-	private fun calloutBodyPath(o: Obj): Path? {
-		if (o.kind != Obj.CALLOUT) return null
-		val b = o.box
-		val p = Path()
-		when (o.design) {
-			1 -> p.addRoundRect(b, 5f, 5f, Path.Direction.CW)
-			2 -> p.addRoundRect(b, 2.5f, 2.5f, Path.Direction.CW)
-			4, 5, 8 -> {
-				p.addRoundRect(b, minOf(9f, b.height() / 2f), minOf(9f, b.height() / 2f), Path.Direction.CW)
-				if (o.hasTip) p.op(tailPath(o, minOf(6f, b.height() / 3f)), Path.Op.UNION)
-			}
-			6 -> {
-				p.set(cloudPath(b))
-				if (o.hasTip) {
-					val c = control(o); val (ex, ey) = edgePoint(b, c?.first ?: o.tipX, c?.second ?: o.tipY)
-					val big = minOf(4f, b.height() / 4f)
-					for ((k, t) in floatArrayOf(0.3f, 0.62f, 0.9f).withIndex()) {
-						val px: Float; val py: Float
-						if (c != null) { val u = 1f - t; px = u * u * ex + 2f * u * t * c.first + t * t * o.tipX; py = u * u * ey + 2f * u * t * c.second + t * t * o.tipY }
-						else { px = ex + (o.tipX - ex) * t; py = ey + (o.tipY - ey) * t }
-						p.addCircle(px, py, big * (1f - k * 0.3f), Path.Direction.CW)
-					}
-				}
-			}
-			7 -> p.set(burstPath(o))
-			10 -> { p.moveTo(b.left, b.top); p.lineTo(b.right, b.top); p.lineTo(b.right, b.bottom - minOf(7f, b.height() / 3f)); p.lineTo(b.right - minOf(7f, b.height() / 3f), b.bottom); p.lineTo(b.left, b.bottom); p.close() }
-			else -> p.addRect(b, Path.Direction.CW)
-		}
-		return p
-	}
-
-	/** Accurate page-point hit test for a callout, including its body, tail, leader and arrowhead. */
-	fun hitTest(o: Obj, x: Float, y: Float, tolerance: Float): Boolean {
-		val t = maxOf(0f, tolerance)
-		if (!bounds(o).apply { inset(-t, -t) }.contains(x, y)) return false
-		if (o.kind != Obj.CALLOUT) return RectF(o.box).apply { inset(-t, -t) }.contains(x, y)
-		val body = calloutBodyPath(o)
-		if (body != null && (pathContains(body, x, y) || pathDistance(body, x, y) <= t)) return true
-		if (o.tag.isNotEmpty()) {
-			val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 7f; typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) }
-			val w = tp.measureText(o.tag) + 7f
-			if (RectF(o.box.left + 5f, o.box.top - 6f, o.box.left + 5f + w, o.box.top + 4f).apply { inset(-t, -t) }.contains(x, y)) return true
-		}
-		if (o.pics > 0 && RectF(o.box.right - 9f, o.box.top - 5f, o.box.right + 3f, o.box.top + 4f).apply { inset(-t, -t) }.contains(x, y)) return true
-		val leader = leaderPath(o)
-		if (leader != null && pathDistance(leader, x, y) <= t + LINE_W[o.lineW.coerceIn(0, 2)]) return true
-		if (o.hasTip && o.design != 6) {
-			val head = when (o.tipStyle) {
-				1 -> HEAD_LEN[o.head.coerceIn(0, 2)] * 0.32f
-				3 -> 0f
-				else -> HEAD_LEN[o.head.coerceIn(0, 2)] * 0.8f
-			}
-			if (Math.hypot((x - o.tipX).toDouble(), (y - o.tipY).toDouble()) <= t + head) return true
-		}
-		return false
 	}
 
 	/** The pointer: line (straight, curved or elbow, solid or dashed) and its end (arrowhead, open arrow, dot or nothing). */
@@ -620,7 +519,7 @@ object Art {
 			if (o.dashed) pathEffect = android.graphics.DashPathEffect(floatArrayOf(lw * 3.5f + 1.5f, lw * 2.5f + 1.2f), 0f)
 		}
 		val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = col }
-		val (path, from) = leaderGeometry(o)
+		val (path, from) = leaderPath(o)
 		c.drawPath(path, stroke)
 		val len = HEAD_LEN[o.head.coerceIn(0, 2)] * (0.85f + 0.15f * o.lineW) * widthScale
 		when (o.tipStyle) {
@@ -732,6 +631,7 @@ object Art {
 		when (o.kind) {
 			Obj.CALLOUT -> {
 				drawLeader(c, o, false)
+				if (o.mode == 3) for ((x,y) in o.anchors) drawLeader(c, o.copy().apply { tipX = x; tipY = y; cx = Float.NaN; cy = Float.NaN; lineKind = 0; anchors = emptyList() }, false)
 				stroke.strokeWidth = LINE_W[o.lineW.coerceIn(0, 2)] * 0.85f
 				when (o.design) {
 					1 -> { // Rounded (older)
@@ -801,6 +701,13 @@ object Art {
 						fill.color = light(o.color, 0.55f)
 						c.drawPath(f2, fill)
 					}
+					11 -> { // Clean card: new design ID; all previous IDs retain their appearance.
+						if (o.solid) { fill.color = (o.backgroundColor and 0x00FFFFFF) or ((o.opacity * 255 / 100) shl 24); c.drawRoundRect(b, 4f, 4f, fill) }
+						stroke.color = light(o.color, 0.45f); stroke.strokeWidth = LINE_W[o.lineW.coerceIn(0,2)]
+						if (o.border) c.drawRoundRect(b, 4f, 4f, stroke)
+						fill.color = o.color
+						c.drawRoundRect(RectF(b.left + 1f, b.top + 3f, b.left + 3f, maxOf(b.top + 3f, b.bottom - 3f)), 1f, 1f, fill)
+					}
 					else -> { // Box
 						if (o.solid) { fill.color = Color.WHITE; c.drawRect(b, fill) }
 						c.drawRect(b, stroke)
@@ -814,9 +721,9 @@ object Art {
 				if (o.design == EXCERPT) {
 					// A piece taken from a PDF: a soft tint and a bar down its left side, no frame.
 					fill.color = (o.color and 0x00FFFFFF) or 0x12000000
-					c.drawRect(b, fill)
+					c.drawRoundRect(b, 4f, 4f, fill)
 					fill.color = o.color or 0xFF000000.toInt()
-					c.drawRect(b.left, b.top, b.left + 1.6f, b.bottom, fill)
+					c.drawRoundRect(RectF(b.left + 1f, b.top + 3f, b.left + 3f, b.bottom - 3f), 1f, 1f, fill)
 				} else {
 					if (o.solid) { fill.color = Color.WHITE; c.drawRect(b, fill) }
 					c.drawRect(b, stroke)
@@ -877,7 +784,7 @@ object Art {
 		c.drawRoundRect(r, CHIP_H / 2f, CHIP_H / 2f, line)
 		c.save()
 		c.clipRect(r)
-		c.drawText(o.label, r.left + 3f, r.centerY() + 2.2f, p)
+		c.drawText(android.text.TextUtils.ellipsize(o.label, android.text.TextPaint(p), maxOf(0f, r.width() - 6f), android.text.TextUtils.TruncateAt.END).toString(), r.left + 3f, r.centerY() + 2.2f, p)
 		c.restore()
 	}
 

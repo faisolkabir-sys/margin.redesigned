@@ -2,6 +2,7 @@ package com.margin.reader
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.RectF
 import android.net.Uri
@@ -29,6 +30,7 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
 import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
 
@@ -52,6 +54,13 @@ class PdfEngine(private val ctx: Context) {
 		const val P_BACKGROUND = 6
 		private const val KEEP_PAGES = 4
 		private val SEQ = AtomicLong()
+		// One worker may own a private notebook path across Activity recreation.
+		private val notebookLocks = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Semaphore>()
+		fun snapshotClosed(ctx: Context, source: File): File? {
+			val lock = notebookLocks.computeIfAbsent(source.canonicalPath) { java.util.concurrent.Semaphore(1) }
+			if (!lock.tryAcquire()) return null
+			return try { Notebooks.snapshot(ctx,source) } finally { lock.release() }
+		}
 	}
 
 	abstract class Job(val prio: Int) : Comparable<Job> {
@@ -80,6 +89,19 @@ class PdfEngine(private val ctx: Context) {
 
 	private val main = Handler(Looper.getMainLooper())
 	private val queue = PriorityBlockingQueue<Job>()
+	private var notebookLock: java.util.concurrent.Semaphore? = null
+	private var writeFailed = false
+	private val mutationCount = java.util.concurrent.atomic.AtomicInteger()
+	val pendingEdits: Boolean get() = mutationCount.get() != 0
+	private var closingGracefully = false
+	private val closeCallbacks = ArrayList<(String?) -> Unit>()
+	private val closeWaiters = ArrayList<() -> Unit>()
+	private var terminated = false
+	private fun privateNotebook(u: Uri): File? {
+		if (u.scheme != "file") return null
+		val f = File(u.path ?: return null)
+		return f.takeIf { it.canonicalPath.startsWith(File(ctx.filesDir,"notebook-pdfs").canonicalPath + File.separator) }
+	}
 	@Volatile var closed = false
 		private set
 
@@ -186,6 +208,10 @@ class PdfEngine(private val ctx: Context) {
 						mode = "copied to the cache once (" + (f.length() / 1024 / 1024) + " MB)"
 					}
 				} else {
+					privateNotebook(uri)?.let { f ->
+						val lock = notebookLocks.computeIfAbsent(f.canonicalPath) { java.util.concurrent.Semaphore(1) }
+						lock.acquire(); notebookLock = lock
+					}
 					val path = if (uri.scheme == "file") uri.path ?: "" else uri.toString()
 					d = Document.openDocument(path)
 					mode = "from a file path"
@@ -775,11 +801,11 @@ class PdfEngine(private val ctx: Context) {
 		val isAttachment: Boolean get() = type == PDFAnnotation.TYPE_FILE_ATTACHMENT
 		val isShape: Boolean get() = type == PDFAnnotation.TYPE_SQUARE || type == PDFAnnotation.TYPE_CIRCLE || type == PDFAnnotation.TYPE_LINE
 		/** Things that can be dragged to another place. */
-		val movable: Boolean get() = isNote || isObj || isAttachment || isShape || isInk
+		val movable: Boolean get() = obj?.locked != true && (isNote || isObj || isAttachment || isShape || isInk)
 		/** Pen strokes and shapes can be made larger or smaller with a corner handle. */
 		val resizable: Boolean get() = isInk || isNote || type == PDFAnnotation.TYPE_SQUARE || type == PDFAnnotation.TYPE_CIRCLE || type == PDFAnnotation.TYPE_LINE
 		/** Where the text of a note lives (sticky note, highlight, callout…). */
-		val text: String get() = obj?.text?.takeIf { it.isNotEmpty() } ?: contents
+		val text: String get() = obj?.text ?: contents
 	}
 
 	/** A form field. */
@@ -890,20 +916,27 @@ class PdfEngine(private val ctx: Context) {
 
 	/** Runs an edit on [page] on the worker; calls back with the page's annotations (null if it failed) and a new annotation's id. */
 	private fun edit(page: Int, name: String, onDone: (List<Annot>?, Int) -> Unit, body: (PDFPage) -> Int) {
+		if (closed) { onDone(null,0); return }
+		mutationCount.incrementAndGet()
+		fun complete(list: List<Annot>?, id: Int) {
+			main.post {
+				try { if (!closed) onDone(list,id) }
+				finally { mutationCount.decrementAndGet() }
+			}
+		}
 		bg(P_VISIBLE) {
-			doc ?: return@bg
 			try {
+				if (doc == null) throw IllegalStateException("Document not open")
 				val pg = load(page).page as? PDFPage ?: throw IllegalStateException("Only PDF files can have notes")
 				val newId = op(name) {
 					val id = body(pg)
 					edited(page, pg)
 					id
 				}
-				val list = readAnnots(page)
-				ui { onDone(list, newId) }
+				complete(readAnnots(page),newId)
 			} catch (t: Throwable) {
 				log("$name failed on page " + (page + 1) + ": $t")
-				ui { onDone(null, 0) }
+				complete(null,0)
 			}
 		}
 	}
@@ -985,7 +1018,7 @@ class PdfEngine(private val ctx: Context) {
 	fun addNote(page: Int, x: Float, y: Float, rgb: Int, text: String, st: TextStyle, icon: String, pics: List<ByteArray>,
 		ex: Extras? = null, onDone: (List<Annot>?, Int) -> Unit) = edit(page, "Note", onDone) { pg ->
 		val a = pg.createAnnotation(PDFAnnotation.TYPE_TEXT)
-		a.setRect(Rect(x, y, x + 20f, y + 20f))
+		a.setRect(Rect(x, y, x + 40f, y + 40f))
 		try { a.setIcon(icon) } catch (_: Throwable) { }
 		a.setColor(rgbFloats(rgb))
 		writeText(a, text, st)
@@ -1021,6 +1054,29 @@ class PdfEngine(private val ctx: Context) {
 
 	private val PICS = "MgnPics"
 
+	/** Downsample oversized JPEGs before embedding them in a notebook/PDF annotation. */
+	private fun optimizeJpeg(bytes: ByteArray): ByteArray {
+		if (bytes.size < 350 * 1024) return bytes
+		return try {
+			val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+			BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+			val longest = maxOf(bounds.outWidth, bounds.outHeight)
+			if (longest <= 1600 || bounds.outWidth <= 0 || bounds.outHeight <= 0) return bytes
+			var sample = 1
+			while (longest / (sample * 2) >= 1600) sample *= 2
+			val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return bytes
+			val scaled = if (maxOf(decoded.width, decoded.height) > 1600) {
+				val scale = 1600f / maxOf(decoded.width, decoded.height)
+				Bitmap.createScaledBitmap(decoded, maxOf(1, (decoded.width * scale).toInt()), maxOf(1, (decoded.height * scale).toInt()), true).also { if (it !== decoded) decoded.recycle() }
+			} else decoded
+			val out = ByteArrayOutputStream()
+			scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+			scaled.recycle()
+			val result = out.toByteArray()
+			if (result.isNotEmpty() && result.size < bytes.size) result else bytes
+		} catch (_: Throwable) { bytes }
+	}
+
 	private fun addPics(a: PDFAnnotation, pics: List<ByteArray>) {
 		if (pics.isEmpty()) return
 		val p = pdf ?: return
@@ -1028,7 +1084,8 @@ class PdfEngine(private val ctx: Context) {
 		val old = o.get(PICS)
 		val arr = p.newArray()
 		if (old != null && !old.isNull) for (k in 0 until old.size()) arr.push(old.get(k))
-		for (bytes in pics) {
+		for (raw in pics) {
+			val bytes = optimizeJpeg(raw)
 			val buf = com.artifex.mupdf.fitz.Buffer()
 			buf.writeBytes(bytes)
 			val now = System.currentTimeMillis()
@@ -1090,6 +1147,13 @@ class PdfEngine(private val ctx: Context) {
 		writeObj(pg, a, o)
 	}
 
+	fun duplicateObj(page: Int, id: Int, o: Obj, onDone: (List<Annot>?, Int) -> Unit) = edit(page, "Duplicate", onDone) { pg ->
+		val old = findAnnot(pg, id) ?: throw IllegalStateException("annotation not found")
+		val a = pg.createAnnotation(wantType(o))
+		copyPics(old, a); copyKeys(old, a)
+		writeObj(pg, a, o)
+	}
+
 	fun updateObj(page: Int, id: Int, o: Obj, onDone: (List<Annot>?, Int) -> Unit) = edit(page, "Change", onDone) { pg ->
 		val a = findAnnot(pg, id) ?: throw IllegalStateException("not found")
 		writeObj(pg, a, o)
@@ -1124,7 +1188,7 @@ class PdfEngine(private val ctx: Context) {
 				if (bytes != null) picture = Art.decode(bytes, 900)
 			}
 		}
-		val (bm, r) = Art.render(o, picture, if (o.kind == Obj.PICTURE) 900f else 1600f)
+		val (bm, r) = Art.render(o, picture, if (o.kind == Obj.PICTURE) 900f else 1000f)
 		picture?.recycle()
 		val png = Art.png(bm)
 		bm.recycle()
@@ -1134,9 +1198,8 @@ class PdfEngine(private val ctx: Context) {
 				a.setIntent(when (o.kind) { Obj.CALLOUT -> PDFAnnotation.IT_FREETEXT_CALLOUT; Obj.TYPEWRITER -> PDFAnnotation.IT_FREETEXT_TYPEWRITER; else -> PDFAnnotation.IT_DEFAULT })
 				a.setRect(Rect(r.left, r.top, r.right, r.bottom))
 				if (o.kind == Obj.CALLOUT && o.hasTip) try {
-					val (ex, ey) = Art.edgePoint(o.box, o.tipX, o.tipY)
-					// Keep the standard PDF callout edge attachment aligned with the
-					// same geometry used by Margin's saved appearance.
+					val ex = o.tipX.coerceIn(o.box.left, o.box.right)
+					val ey = o.tipY.coerceIn(o.box.top, o.box.bottom)
 					a.setCalloutLine(arrayOf(com.artifex.mupdf.fitz.Point(o.tipX, o.tipY), com.artifex.mupdf.fitz.Point(ex, ey)))
 					a.setLineEndingStyles(PDFAnnotation.LINE_ENDING_CLOSED_ARROW, PDFAnnotation.LINE_ENDING_NONE)
 				} catch (_: Throwable) { }
@@ -1198,10 +1261,10 @@ class PdfEngine(private val ctx: Context) {
 		val o = r0?.obj
 		var nid = id
 		if (o != null) {
+			if (o.locked) return@edit id
 			o.box.offset(dx, dy)
-			// A manually shaped curve/elbow keeps its routing: its control/corner
-			// follows half the box movement while the pointer tip stays anchored.
-			if (!o.cx.isNaN() && !o.cy.isNaN()) { o.cx += dx / 2f; o.cy += dy / 2f }
+			// A curved line keeps its shape: its bend moves half as far as the box (the tip stays).
+			if (!o.cx.isNaN()) { o.cx += dx / 2f; o.cy += dy / 2f }
 			nid = writeObj(pg, a, o)
 			if (o.kind == Obj.PICTURE) for (x in pg.annotations ?: emptyArray()) {
 				val xo = try { readOne(x)?.obj } catch (_: Throwable) { null } ?: continue
@@ -1448,7 +1511,9 @@ class PdfEngine(private val ctx: Context) {
 
 	private fun filtered(p: Page): DisplayList? {
 		val pg = p as? PDFPage ?: return null
-		if (calloutMode == 0 && skipIds.isEmpty()) return null
+		if (calloutMode == 0 && skipIds.isEmpty() && !(pg.annotations ?: emptyArray()).any { a ->
+			a.type == PDFAnnotation.TYPE_FREE_TEXT && (Obj.parse(str(a.getObject(), Obj.KEY), "")?.mode ?: 0) in 1..2
+		}) return null
 		val dl = DisplayList(pg.bounds)
 		val dev = com.artifex.mupdf.fitz.DisplayListDevice(dl)
 		val id = Matrix.Identity()
@@ -1458,9 +1523,9 @@ class PdfEngine(private val ctx: Context) {
 				try {
 					if (a.type == PDFAnnotation.TYPE_POPUP || (a.flags and (PDFAnnotation.IS_HIDDEN or PDFAnnotation.IS_NO_VIEW)) != 0) continue
 					if (idOf(a) in skipIds) continue
-					if (calloutMode != 0 && a.type == PDFAnnotation.TYPE_FREE_TEXT) {
-						val js = str(a.getObject(), Obj.KEY)
-						if (js != null && Obj.parse(js, "")?.kind == Obj.CALLOUT) continue
+					if (a.type == PDFAnnotation.TYPE_FREE_TEXT) {
+						val o = Obj.parse(str(a.getObject(), Obj.KEY), "")
+						if (o?.kind == Obj.CALLOUT && (calloutMode != 0 || o.mode in 1..2)) continue
 					}
 					a.run(dev, id, null)
 				} catch (_: Throwable) { }
@@ -1607,8 +1672,11 @@ class PdfEngine(private val ctx: Context) {
 	/* ---------- undo / redo ---------- */
 
 	fun undo(redo: Boolean, onDone: (Boolean) -> Unit) {
+		if (closed) { onDone(false); return }
+		mutationCount.incrementAndGet()
 		bg(P_VISIBLE) {
-			val p = pdf ?: return@bg
+			val p = pdf
+			if (p == null) { main.post { try { if (!closed) onDone(false) } finally { mutationCount.decrementAndGet() } }; return@bg }
 			var ok = false
 			try {
 				if (if (redo) p.canRedo() else p.canUndo()) {
@@ -1620,7 +1688,7 @@ class PdfEngine(private val ctx: Context) {
 				}
 			} catch (t: Throwable) { log("undo failed: $t") }
 			val d = try { p.hasUnsavedChanges() } catch (_: Throwable) { true }
-			ui { if (ok) dirty = d; onDone(ok) }
+			main.post { try { if (!closed) { if (ok) dirty = d; onDone(ok) } } finally { mutationCount.decrementAndGet() } }
 		}
 	}
 
@@ -1712,24 +1780,26 @@ class PdfEngine(private val ctx: Context) {
 	 * Writes the changes into the PDF itself. Normally MuPDF appends only the changes to the end of
 	 * the file (an incremental save), so even a 500 MB PDF saves quickly and nothing is copied. If the
 	 * file can't be written that way, the whole PDF is saved to a temporary file, copied over the
-	 * original, and reopened. [first] runs it before everything else waiting (used when closing).
+	 * original, and reopened. The legacy first parameter is retained for callers but never
+	 * bypasses accepted edit jobs. Private notebooks use an atomic full-save fallback.
 	 */
-	fun save(first: Boolean = false, onDone: (String?) -> Unit) {
+	fun save(first: Boolean = false, compact: Boolean = false, onDone: (String?) -> Unit) {
 		val u = uri
-		post(object : Job(if (first) -200 else P_PREFETCH) {
+		post(object : Job(P_PREFETCH) {
 			override fun run() {
 				val p = pdf
 				if (p == null || u == null) { ui { onDone("Only PDF files can be saved") }; return }
-				if (!p.hasUnsavedChanges()) { ui { dirty = false; onDone(null) }; return }
+				if (!writeFailed && (try { !p.hasUnsavedChanges() } catch (_: Throwable) { false })) { ui { dirty = false; onDone(null) }; return }
 				val t0 = SystemClock.elapsedRealtime()
 				var err: String? = null
 				var how = ""
 				var ok = false
-				if (p.canBeSavedIncrementally()) {
+				if (!writeFailed && !compact && privateNotebook(u) == null && (try { p.canBeSavedIncrementally() } catch (_: Throwable) { false })) {
 					try {
 						openRw(u).use { fd ->
 							p.save(FdStream(fd.fileDescriptor), "incremental")
-							try { fd.fileDescriptor.sync() } catch (_: Throwable) { }
+							if (privateNotebook(u) != null) fd.fileDescriptor.sync()
+						else try { fd.fileDescriptor.sync() } catch (_: Throwable) { }
 						}
 						ok = true
 						how = "added the changes to the end of the file"
@@ -1740,7 +1810,7 @@ class PdfEngine(private val ctx: Context) {
 				}
 				if (!ok) {
 					try {
-						fullSave(p, u)
+						fullSave(p, u, compact)
 						ok = true
 						how = "wrote the whole file again"
 					} catch (t: Throwable) {
@@ -1749,8 +1819,9 @@ class PdfEngine(private val ctx: Context) {
 					}
 				}
 				if (ok) log("saved: " + how + ", " + (SystemClock.elapsedRealtime() - t0) + " ms")
-				val e = if (ok) null else err
-				ui { if (ok) dirty = false; onDone(e) }
+				writeFailed = !ok
+				val e = if (ok) null else err ?: "PDF save failed"
+				ui { dirty = !ok; onDone(e) }
 			}
 		})
 	}
@@ -1779,12 +1850,21 @@ class PdfEngine(private val ctx: Context) {
 		})
 	}
 
-	private fun fullSave(p: PDFDocument, u: Uri) {
-		val tmp = File(ctx.cacheDir, "save-" + System.currentTimeMillis() + ".pdf")
+	private fun fullSave(p: PDFDocument, u: Uri, compact: Boolean = false) {
+		val notebook = privateNotebook(u)
+		val tmp = if (notebook != null) File.createTempFile("." + notebook.nameWithoutExtension.take(32) + "-save-", ".pdf", notebook.parentFile) else File.createTempFile("save-", ".pdf", ctx.cacheDir)
+		var published = false
 		try {
-			p.save(tmp.absolutePath, "compress=yes")
+			p.save(tmp.absolutePath, if (compact) "garbage=1,compress=yes" else "compress=yes")
 			val len = tmp.length()
 			var written = false
+			if (notebook != null) {
+				java.io.RandomAccessFile(tmp,"rw").use { it.fd.sync() }
+				Notebooks.verifyPdf(tmp)
+				// Same-directory POSIX rename: the previous PDF remains intact until publication.
+				Os.rename(tmp.absolutePath,notebook.absolutePath)
+				published = true; written = true
+			}
 			if (u.scheme == "content") {
 				// Write over the file and cut it to the new length ourselves: some storage apps ignore "truncate",
 				// which leaves old bytes at the end and makes the PDF look damaged next time.
@@ -1816,7 +1896,9 @@ class PdfEngine(private val ctx: Context) {
 				if (now > len) log("warning: the file is longer than what was written ($now > $len)")
 			}
 		} finally {
-			tmp.delete()
+			// On a notebook failure retain a nonempty recovery candidate, never overwrite the old PDF.
+			if (notebook == null || published || tmp.length() == 0L) tmp.delete()
+			else log("Notebook recovery candidate: " + tmp.name)
 		}
 		// The file under the open document was replaced: open it again.
 		for (l in loaded.values) free(l)
@@ -1873,6 +1955,53 @@ class PdfEngine(private val ctx: Context) {
 
 	/* ---------- close ---------- */
 
+	/** A snapshot must be taken on the same worker that writes the notebook. */
+	fun snapshotSaved(onDone: (File?, String?) -> Unit) {
+		val u = uri
+		if (closed || u == null) { onDone(null,"Document closed"); return }
+		bg(P_PREFETCH) {
+			var result: File? = null
+			var error: String? = null
+			try {
+				val source = privateNotebook(u) ?: throw IOException("Not a private notebook")
+				result = Notebooks.snapshot(ctx,source)
+			} catch (t: Throwable) { error = t.message ?: t.toString() }
+			main.post { onDone(result,error) }
+		}
+	}
+
+	/** Drain edits including callback-chained mutations, then save and release on the worker.
+	 * The callback is independent of Activity handlers and runs after MuPDF has actually closed. */
+	fun saveAndClose(notebookId: String? = null, onDone: (String?) -> Unit = {}) {
+		if (closed) { close { onDone(null) }; return }
+		closeCallbacks.add(onDone)
+		if (closingGracefully) return
+		closingGracefully = true
+		fun finish(error: String?) {
+			val callbacks = closeCallbacks.toList(); closeCallbacks.clear()
+			closingGracefully = false
+			callbacks.forEach { it(error) }
+		}
+		fun drain() {
+			if (pendingEdits) { main.postDelayed({ drain() },20); return }
+			save(false, false) { err ->
+				if (err != null) { finish(err); return@save }
+				if (pendingEdits || dirty) { drain(); return@save }
+				if (notebookId != null && Notebooks.hasPublicFolder(ctx)) {
+					snapshotSaved { snapshot,error ->
+						if (pendingEdits || dirty) { snapshot?.delete(); drain() }
+						else {
+							if (snapshot != null) Notebooks.enqueueSync(ctx,notebookId,snapshot) { failure -> if (failure != null) log("Folder sync failed: $failure") }
+							else log("Final notebook snapshot failed: $error")
+							close { finish(null) }
+						}
+					}
+				} else close { finish(null) }
+			}
+		}
+		drain()
+	}
+    
 	private inner class QuitJob : Job(-100) {
 		override fun run() {
 			for (l in loaded.values) free(l)
@@ -1882,12 +2011,22 @@ class PdfEngine(private val ctx: Context) {
 			pdf = null
 			try { pfd?.close() } catch (_: Throwable) { }
 			pfd = null
+			notebookLock?.release(); notebookLock = null
+			main.post {
+				terminated = true
+				val callbacks = closeWaiters.toList(); closeWaiters.clear()
+				callbacks.forEach { it() }
+			}
 		}
 	}
 
-	fun close() {
+	fun close(onClosed: (() -> Unit)? = null) {
+		if (onClosed != null) {
+			if (terminated) { main.post { onClosed() }; return }
+			closeWaiters.add(onClosed)
+		}
 		if (closed) return
-		queue.add(QuitJob())
 		closed = true
+		queue.add(QuitJob())
 	}
 }

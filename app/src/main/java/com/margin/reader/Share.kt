@@ -139,7 +139,7 @@ object Images {
  * Capture: the screen picture with a frame to choose a part of it. Drag a corner or edge
  * handle to resize, drag inside to move.
  */
-class CaptureView(ctx: Context, private val bm: Bitmap) : View(ctx) {
+class CaptureView(ctx: Context, private val bm: Bitmap, private val preset: RectF? = null) : View(ctx) {
 	private val frame = RectF()
 	private val dim = Paint().apply { color = 0x99000000.toInt() }
 	private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.ACCENT; style = Paint.Style.STROKE; strokeWidth = Ui.dpf(ctx, 2f) }
@@ -151,7 +151,14 @@ class CaptureView(ctx: Context, private val bm: Bitmap) : View(ctx) {
 	private val minSize = Ui.dpf(ctx, 40f)
 
 	override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-		if (frame.isEmpty) frame.set(w * 0.15f, h * 0.25f, w * 0.85f, h * 0.6f)
+		if (frame.isEmpty) {
+			val r = preset?.let { RectF(it).apply { if (!intersect(0f, 0f, bm.width.toFloat(), bm.height.toFloat())) setEmpty() } }
+			if (r != null && r.width() >= 2f && r.height() >= 2f) {
+				frame.set(r.left * w / bm.width, r.top * h / bm.height, r.right * w / bm.width, r.bottom * h / bm.height)
+				if (frame.width() < minSize) { frame.right = minOf(w.toFloat(), frame.left + minSize); frame.left = maxOf(0f, frame.right - minSize) }
+				if (frame.height() < minSize) { frame.bottom = minOf(h.toFloat(), frame.top + minSize); frame.top = maxOf(0f, frame.bottom - minSize) }
+			} else frame.set(w * 0.15f, h * 0.25f, w * 0.85f, h * 0.6f)
+		}
 	}
 
 	private fun handles(): List<Pair<Float, Float>> = listOf(
@@ -160,7 +167,7 @@ class CaptureView(ctx: Context, private val bm: Bitmap) : View(ctx) {
 	)
 
 	override fun onDraw(c: Canvas) {
-		c.drawBitmap(bm, 0f, 0f, null)
+		c.drawBitmap(bm, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), null)
 		c.drawRect(0f, 0f, width.toFloat(), frame.top, dim)
 		c.drawRect(0f, frame.bottom, width.toFloat(), height.toFloat(), dim)
 		c.drawRect(0f, frame.top, frame.left, frame.bottom, dim)
@@ -203,11 +210,16 @@ class CaptureView(ctx: Context, private val bm: Bitmap) : View(ctx) {
 		return true
 	}
 
+	fun bitmapRegion(): RectF {
+		val sx = bm.width.toFloat() / maxOf(1, width); val sy = bm.height.toFloat() / maxOf(1, height)
+		return RectF(frame.left * sx, frame.top * sy, frame.right * sx, frame.bottom * sy)
+	}
 	fun cropped(): Bitmap {
-		val l = frame.left.toInt().coerceIn(0, bm.width - 1)
-		val t = frame.top.toInt().coerceIn(0, bm.height - 1)
-		val w = frame.width().toInt().coerceIn(1, bm.width - l)
-		val h = frame.height().toInt().coerceIn(1, bm.height - t)
+		val r = bitmapRegion()
+		val l = r.left.toInt().coerceIn(0, bm.width - 1)
+		val t = r.top.toInt().coerceIn(0, bm.height - 1)
+		val w = r.width().toInt().coerceIn(1, bm.width - l)
+		val h = r.height().toInt().coerceIn(1, bm.height - t)
 		return Bitmap.createBitmap(bm, l, t, w, h)
 	}
 }

@@ -4,6 +4,16 @@ A fast, minimal PDF reader with notes, built on **MuPDF 1.28.5** (`com.artifex.m
 project setup of Artifex's **mupdf-android-viewer** (AGPL-3.0, commit in `third_party/MUPDF-VIEWER-COMMIT`).
 Kotlin, classic Android Views, no WebView. App id `com.margin.reader`.
 
+## Development roadmap
+
+The approved feature backlog and implementation order are maintained in [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md). These are planned items, not claims that the features are already implemented.
+
+**Combined development preview:** All eleven roadmap workstreams have first-pass source changes. This is an uncompiled development snapshot, not a release build. See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Callout creation remains hidden until its redesigned interaction is tested; existing Callout annotations and legacy designs remain supported in the source.
+
+**Notebook:** Opens as a movable floating popup by default. Touching the main PDF hides it without closing the notebook; tap Notebook to reopen at the same position. Settings → Notebooks allows Floating/Docked, auto-hide and direct typing choices.
+
+**New actions:** More → Gesture select, Bookmarks, Open floating PDF viewer. Layout → Select pages to crop / Even crop margins. The secondary popup viewer is read-only; Open tab transfers it to the normal annotation-capable reader.
+
 ## Build (GitHub, no Android Studio)
 Push to GitHub (include the hidden `.github` folder). Actions → *Build Margin APK* builds it; Releases →
 *Margin native (latest build)* → `Margin.apk`. Every build uses the same key (`android-signing/debug.keystore`),
